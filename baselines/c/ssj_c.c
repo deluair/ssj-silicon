@@ -1,0 +1,657 @@
+/*
+ * Matched-algorithm C baseline for ABRS (2021, Econometrica) Sequence-Space Jacobians,
+ * Fake-News Algorithm & 1-Asset HANK General Equilibrium Solve.
+ *
+ * Compiled with: clang -O3 -mcpu=native -o baselines/c/ssj_c baselines/c/ssj_c.c -lm
+ * Zero unfair handicaps: idiomatic restrict-qualified FP64 loops over the exact same
+ * binary input/output format and internal cntvct_el0/cntfrq_el0 monotonic timer as
+ * dist/ssj_arm64.
+ */
+
+#include <fcntl.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define INPUT_MAGIC  0x53534A315F41524DULL
+#define OUTPUT_MAGIC 0x53534A4F55543031ULL
+
+typedef struct {
+    uint64_t magic;
+    uint64_t n_a;
+    uint64_t n_e;
+    uint64_t T;
+    uint64_t max_egm_iter;
+    uint64_t max_dist_iter;
+    double beta;
+    double r_ss;
+    double Z_ss;
+    double B_ss;
+    double tol_egm;
+    double tol_dist;
+    double h_fd;
+    double reserved0;
+    uint64_t reserved1;
+    uint64_t reserved2;
+} InputHeader;
+
+typedef struct {
+    uint64_t magic;
+    uint64_t n_a;
+    uint64_t n_e;
+    uint64_t T;
+    uint64_t egm_iters;
+    uint64_t dist_iters;
+    uint64_t ticks_total;
+    uint64_t cntfrq_hz;
+    uint64_t ticks_ss;
+    uint64_t ticks_fn;
+    uint64_t ticks_ge;
+    double A_ss;
+    double C_ss;
+    double mpc_impact;
+    double dY_mon_0;
+    double dY_fisc_0;
+} OutputHeader;
+
+static inline uint64_t read_cntvct(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+
+static inline uint64_t read_cntfrq(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+    return v;
+}
+
+/* Dense small-left matmul: out[n_e, n_a] = scale * (M[n_e, n_e] @ X[n_e, n_a]) */
+static void matmul_small_left(
+    double *restrict out,
+    const double *restrict M,
+    const double *restrict X,
+    size_t n_e,
+    size_t n_a,
+    double scale
+) {
+    for (size_t j = 0; j < n_e; ++j) {
+        double *restrict oj = out + j * n_a;
+        double m0 = scale * M[j * n_e + 0];
+        const double *restrict x0 = X;
+        for (size_t i = 0; i < n_a; ++i) {
+            oj[i] = m0 * x0[i];
+        }
+        for (size_t k = 1; k < n_e; ++k) {
+            double mk = scale * M[j * n_e + k];
+            const double *restrict xk = X + k * n_a;
+            for (size_t i = 0; i < n_a; ++i) {
+                oj[i] += mk * xk[i];
+            }
+        }
+    }
+}
+
+/* Single Carroll (2006) EGM backward step */
+static void egm_step(
+    double *restrict Va_out,
+    double *restrict a_pol,
+    double *restrict c_pol,
+    double *restrict scratch_W,
+    const double *restrict Va_next,
+    const double *restrict a_grid,
+    const double *restrict e_grid,
+    const double *restrict Pi,
+    size_t n_e,
+    size_t n_a,
+    double beta,
+    double r,
+    double Z
+) {
+    const double one_plus_r = 1.0 + r;
+    matmul_small_left(scratch_W, Pi, Va_next, n_e, n_a, beta);
+
+    for (size_t j = 0; j < n_e; ++j) {
+        double *restrict m_endog = scratch_W + j * n_a;
+        for (size_t i = 0; i < n_a; ++i) {
+            m_endog[i] = (1.0 / m_endog[i]) + a_grid[i];
+        }
+
+        double *restrict ap = a_pol + j * n_a;
+        double *restrict cp = c_pol + j * n_a;
+        double *restrict vo = Va_out + j * n_a;
+        const double Ze = Z * e_grid[j];
+        size_t idx = 0;
+
+        for (size_t i = 0; i < n_a; ++i) {
+            double m = one_plus_r * a_grid[i] + Ze;
+            double a_val;
+            if (m <= m_endog[0]) {
+                a_val = a_grid[0];
+            } else if (m >= m_endog[n_a - 1]) {
+                a_val = a_grid[n_a - 1];
+            } else {
+                while (idx < n_a - 2 && m_endog[idx + 1] < m) {
+                    idx++;
+                }
+                double t = (m - m_endog[idx]) / (m_endog[idx + 1] - m_endog[idx]);
+                a_val = a_grid[idx] + t * (a_grid[idx + 1] - a_grid[idx]);
+            }
+            ap[i] = a_val;
+            double c_val = m - a_val;
+            cp[i] = c_val;
+            vo[i] = one_plus_r / c_val;
+        }
+    }
+}
+
+/* Compute Young (2010) lottery indices & lower-bracket weights for a_pol */
+static void get_lottery(
+    uint64_t *restrict idx_out,
+    double *restrict w_out,
+    const double *restrict a_pol,
+    const double *restrict a_grid,
+    size_t n_e,
+    size_t n_a
+) {
+    for (size_t j = 0; j < n_e; ++j) {
+        const double *restrict ap = a_pol + j * n_a;
+        uint64_t *restrict io = idx_out + j * n_a;
+        double *restrict wo = w_out + j * n_a;
+        size_t k = 0;
+        for (size_t i = 0; i < n_a; ++i) {
+            double a = ap[i];
+            if (a <= a_grid[0]) {
+                io[i] = 0;
+                wo[i] = 1.0;
+            } else if (a >= a_grid[n_a - 1]) {
+                io[i] = n_a - 2;
+                wo[i] = 0.0;
+            } else {
+                while (k < n_a - 2 && a_grid[k + 1] <= a) {
+                    k++;
+                }
+                while (k > 0 && a_grid[k] > a) {
+                    k--;
+                }
+                double w = (a_grid[k + 1] - a) / (a_grid[k + 1] - a_grid[k]);
+                if (w < 0.0) w = 0.0;
+                if (w > 1.0) w = 1.0;
+                io[i] = (uint64_t)k;
+                wo[i] = w;
+            }
+        }
+    }
+}
+
+/* Forward distribution step: D_out = PiT @ L(D_in) */
+static void forward_step(
+    double *restrict D_out,
+    double *restrict D_mid,
+    const double *restrict D_in,
+    const uint64_t *restrict idx,
+    const double *restrict w,
+    const double *restrict PiT,
+    size_t n_e,
+    size_t n_a
+) {
+    memset(D_mid, 0, n_e * n_a * sizeof(double));
+    for (size_t j = 0; j < n_e; ++j) {
+        const double *restrict din = D_in + j * n_a;
+        const uint64_t *restrict ij = idx + j * n_a;
+        const double *restrict wj = w + j * n_a;
+        double *restrict dm = D_mid + j * n_a;
+        for (size_t i = 0; i < n_a; ++i) {
+            size_t k = (size_t)ij[i];
+            double d = din[i];
+            double p = wj[i];
+            dm[k] += p * d;
+            dm[k + 1] += (1.0 - p) * d;
+        }
+    }
+    matmul_small_left(D_out, PiT, D_mid, n_e, n_a, 1.0);
+}
+
+/* Adjoint expectation step: X_out = L^T(Pi @ X_in) */
+static void expect_step(
+    double *restrict X_out,
+    double *restrict X_mid,
+    const double *restrict X_in,
+    const uint64_t *restrict idx,
+    const double *restrict w,
+    const double *restrict Pi,
+    size_t n_e,
+    size_t n_a
+) {
+    matmul_small_left(X_mid, Pi, X_in, n_e, n_a, 1.0);
+    for (size_t j = 0; j < n_e; ++j) {
+        const double *restrict xm = X_mid + j * n_a;
+        const uint64_t *restrict ij = idx + j * n_a;
+        const double *restrict wj = w + j * n_a;
+        double *restrict xo = X_out + j * n_a;
+        for (size_t i = 0; i < n_a; ++i) {
+            size_t k = (size_t)ij[i];
+            double p = wj[i];
+            xo[i] = p * xm[k] + (1.0 - p) * xm[k + 1];
+        }
+    }
+}
+
+/* Fake-News matrix F[T, T] and Jacobian J[T, T] from dO_dir[T], E_O[T-1, N], dD[T, N] */
+static void build_fake_news_and_J(
+    double *restrict F,
+    double *restrict J,
+    const double *restrict dO_dir,
+    const double *restrict E_O,
+    const double *restrict dD,
+    size_t T,
+    size_t N
+) {
+    /* Row 0 */
+    memcpy(F, dO_dir, T * sizeof(double));
+    /* Rows 1..T-1: F[t, s] = dot(E_O[t-1], dD[s]) with 4-column unrolling (strict FP64) */
+    for (size_t t = 1; t < T; ++t) {
+        const double *restrict et = E_O + (t - 1) * N;
+        double *restrict ft = F + t * T;
+        size_t s = 0;
+        for (; s + 3 < T; s += 4) {
+            const double *restrict d0 = dD + (s + 0) * N;
+            const double *restrict d1 = dD + (s + 1) * N;
+            const double *restrict d2 = dD + (s + 2) * N;
+            const double *restrict d3 = dD + (s + 3) * N;
+            double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+            for (size_t k = 0; k < N; ++k) {
+                double e = et[k];
+                a0 += e * d0[k];
+                a1 += e * d1[k];
+                a2 += e * d2[k];
+                a3 += e * d3[k];
+            }
+            ft[s + 0] = a0;
+            ft[s + 1] = a1;
+            ft[s + 2] = a2;
+            ft[s + 3] = a3;
+        }
+        for (; s < T; ++s) {
+            const double *restrict ds = dD + s * N;
+            double acc = 0.0;
+            for (size_t k = 0; k < N; ++k) {
+                acc += et[k] * ds[k];
+            }
+            ft[s] = acc;
+        }
+    }
+    /* Recursive accumulation J[t, s] = J[t-1, s-1] + F[t, s] */
+    memcpy(J, F, T * sizeof(double));
+    for (size_t t = 1; t < T; ++t) {
+        const double *restrict jprev = J + (t - 1) * T;
+        const double *restrict ft = F + t * T;
+        double *restrict jt = J + t * T;
+        jt[0] = ft[0];
+        for (size_t s = 1; s < T; ++s) {
+            jt[s] = jprev[s - 1] + ft[s];
+        }
+    }
+}
+
+/* In-place partial-pivoting LU factorization of A[T, T] with row permutation piv[T] */
+static int lu_factorize(double *restrict A, size_t *restrict piv, size_t T) {
+    for (size_t i = 0; i < T; ++i) piv[i] = i;
+    for (size_t k = 0; k < T; ++k) {
+        size_t p = k;
+        double maxv = fabs(A[k * T + k]);
+        for (size_t i = k + 1; i < T; ++i) {
+            double v = fabs(A[i * T + k]);
+            if (v > maxv) {
+                maxv = v;
+                p = i;
+            }
+        }
+        if (maxv == 0.0) return -1;
+        if (p != k) {
+            size_t tmp = piv[k];
+            piv[k] = piv[p];
+            piv[p] = tmp;
+            double *rk = A + k * T;
+            double *rp = A + p * T;
+            for (size_t j = 0; j < T; ++j) {
+                double t = rk[j];
+                rk[j] = rp[j];
+                rp[j] = t;
+            }
+        }
+        double inv_piv = 1.0 / A[k * T + k];
+        const double *restrict rk = A + k * T;
+        for (size_t i = k + 1; i < T; ++i) {
+            double *restrict ri = A + i * T;
+            double lik = ri[k] * inv_piv;
+            ri[k] = lik;
+            for (size_t j = k + 1; j < T; ++j) {
+                ri[j] -= lik * rk[j];
+            }
+        }
+    }
+    return 0;
+}
+
+/* Solve LU x = P b */
+static void lu_solve(
+    double *restrict x,
+    const double *restrict LU,
+    const size_t *restrict piv,
+    const double *restrict b,
+    size_t T
+) {
+    for (size_t i = 0; i < T; ++i) {
+        x[i] = b[piv[i]];
+    }
+    for (size_t i = 1; i < T; ++i) {
+        const double *restrict ri = LU + i * T;
+        double s = x[i];
+        for (size_t j = 0; j < i; ++j) {
+            s -= ri[j] * x[j];
+        }
+        x[i] = s;
+    }
+    for (size_t ii = T; ii-- > 0;) {
+        const double *restrict ri = LU + ii * T;
+        double s = x[ii];
+        for (size_t j = ii + 1; j < T; ++j) {
+            s -= ri[j] * x[j];
+        }
+        x[ii] = s / ri[ii];
+    }
+}
+
+static void matvec(double *restrict y, const double *restrict M, const double *restrict x, size_t T) {
+    for (size_t i = 0; i < T; ++i) {
+        const double *restrict ri = M + i * T;
+        double acc = 0.0;
+        for (size_t j = 0; j < T; ++j) {
+            acc += ri[j] * x[j];
+        }
+        y[i] = acc;
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "Usage: %s <input.bin> <output.bin>\n", argv[0]);
+        return 1;
+    }
+
+    int fd = open(argv[1], O_RDONLY);
+    if (fd < 0) {
+        perror("open input");
+        return 2;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(InputHeader)) {
+        close(fd);
+        return 2;
+    }
+    void *mapped = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) {
+        perror("mmap input");
+        return 2;
+    }
+
+    const InputHeader *hdr = (const InputHeader *)mapped;
+    if (hdr->magic != INPUT_MAGIC) {
+        fprintf(stderr, "Bad input magic\n");
+        munmap(mapped, (size_t)st.st_size);
+        return 2;
+    }
+
+    const size_t n_a = (size_t)hdr->n_a;
+    const size_t n_e = (size_t)hdr->n_e;
+    const size_t T = (size_t)hdr->T;
+    const size_t N = n_e * n_a;
+    const double *p = (const double *)((const uint8_t *)mapped + 128);
+    const double *a_grid = p; p += n_a;
+    const double *e_grid = p; p += n_e;
+    const double *pi_ss  = p; p += n_e;
+    const double *Pi     = p; p += n_e * n_e;
+    const double *PiT    = p; p += n_e * n_e;
+    const double *dr_mon = p; p += T;
+    const double *neg_dT = p;
+
+    /* Workspace allocation */
+    double *Va_ss     = aligned_alloc(64, N * sizeof(double));
+    double *Va_tmp    = aligned_alloc(64, N * sizeof(double));
+    double *a_ss      = aligned_alloc(64, N * sizeof(double));
+    double *c_ss      = aligned_alloc(64, N * sizeof(double));
+    double *a_tmp     = aligned_alloc(64, N * sizeof(double));
+    double *c_tmp     = aligned_alloc(64, N * sizeof(double));
+    double *scratch   = aligned_alloc(64, N * sizeof(double));
+    double *D_ss      = aligned_alloc(64, N * sizeof(double));
+    double *D_tmp     = aligned_alloc(64, N * sizeof(double));
+    uint64_t *idx_ss  = aligned_alloc(64, N * sizeof(uint64_t));
+    double *w_ss      = aligned_alloc(64, N * sizeof(double));
+    uint64_t *idx_tmp = aligned_alloc(64, N * sizeof(uint64_t));
+    double *w_tmp     = aligned_alloc(64, N * sizeof(double));
+
+    double *E_C       = aligned_alloc(64, (T - 1) * N * sizeof(double));
+    double *E_A       = aligned_alloc(64, (T - 1) * N * sizeof(double));
+    double *dD_r      = aligned_alloc(64, T * N * sizeof(double));
+    double *dD_Y      = aligned_alloc(64, T * N * sizeof(double));
+    double *dC_r      = aligned_alloc(64, T * sizeof(double));
+    double *dA_r      = aligned_alloc(64, T * sizeof(double));
+    double *dC_Y      = aligned_alloc(64, T * sizeof(double));
+    double *dA_Y      = aligned_alloc(64, T * sizeof(double));
+
+    double *F_tmp     = aligned_alloc(64, T * T * sizeof(double));
+    double *F_CY      = aligned_alloc(64, T * T * sizeof(double));
+    double *J_Cr      = aligned_alloc(64, T * T * sizeof(double));
+    double *J_Ar      = aligned_alloc(64, T * T * sizeof(double));
+    double *J_CY      = aligned_alloc(64, T * T * sizeof(double));
+    double *J_AY      = aligned_alloc(64, T * T * sizeof(double));
+
+    double *H_U       = aligned_alloc(64, T * T * sizeof(double));
+    size_t *piv       = aligned_alloc(64, T * sizeof(size_t));
+    double *rhs_mon   = aligned_alloc(64, T * sizeof(double));
+    double *rhs_fisc  = aligned_alloc(64, T * sizeof(double));
+    double *dY_mon    = aligned_alloc(64, T * sizeof(double));
+    double *dA_mon    = aligned_alloc(64, T * sizeof(double));
+    double *dY_fisc   = aligned_alloc(64, T * sizeof(double));
+    double *dA_fisc   = aligned_alloc(64, T * sizeof(double));
+    double *vec_tmp   = aligned_alloc(64, T * sizeof(double));
+
+    uint64_t cntfrq = read_cntfrq();
+    uint64_t t0 = read_cntvct();
+
+    /* ---------- STAGE 1: Steady-state EGM + Young lottery stationary dist ---------- */
+    for (size_t j = 0; j < n_e; ++j) {
+        for (size_t i = 0; i < n_a; ++i) {
+            double c0 = 0.05 * a_grid[i] + hdr->Z_ss * e_grid[j];
+            if (c0 < 1e-4) c0 = 1e-4;
+            Va_ss[j * n_a + i] = (1.0 + hdr->r_ss) / c0;
+        }
+    }
+
+    uint64_t egm_iters = 0;
+    for (uint64_t it = 1; it <= hdr->max_egm_iter; ++it) {
+        egm_step(Va_tmp, a_ss, c_ss, scratch, Va_ss, a_grid, e_grid, Pi, n_e, n_a, hdr->beta, hdr->r_ss, hdr->Z_ss);
+        double max_diff = 0.0;
+        for (size_t k = 0; k < N; ++k) {
+            double d = fabs(Va_tmp[k] - Va_ss[k]);
+            if (d > max_diff) max_diff = d;
+            Va_ss[k] = Va_tmp[k];
+        }
+        egm_iters = it;
+        if (max_diff < hdr->tol_egm) break;
+    }
+
+    get_lottery(idx_ss, w_ss, a_ss, a_grid, n_e, n_a);
+    memset(D_ss, 0, N * sizeof(double));
+    for (size_t j = 0; j < n_e; ++j) {
+        D_ss[j * n_a + 0] = pi_ss[j];
+    }
+
+    uint64_t dist_iters = 0;
+    for (uint64_t dit = 1; dit <= hdr->max_dist_iter; ++dit) {
+        forward_step(D_tmp, scratch, D_ss, idx_ss, w_ss, PiT, n_e, n_a);
+        double max_diff = 0.0;
+        for (size_t k = 0; k < N; ++k) {
+            double d = fabs(D_tmp[k] - D_ss[k]);
+            if (d > max_diff) max_diff = d;
+            D_ss[k] = D_tmp[k];
+        }
+        dist_iters = dit;
+        if (max_diff < hdr->tol_dist) break;
+    }
+
+    double A_ss = 0.0, C_ss = 0.0;
+    for (size_t k = 0; k < N; ++k) {
+        A_ss += D_ss[k] * a_ss[k];
+        C_ss += D_ss[k] * c_ss[k];
+    }
+
+    uint64_t t1 = read_cntvct();
+
+    /* ---------- STAGE 2: ABRS (2021) Fake-News Algorithm ---------- */
+    memcpy(E_C, c_ss, N * sizeof(double));
+    memcpy(E_A, a_ss, N * sizeof(double));
+    for (size_t t = 1; t < T - 1; ++t) {
+        expect_step(E_C + t * N, scratch, E_C + (t - 1) * N, idx_ss, w_ss, Pi, n_e, n_a);
+        expect_step(E_A + t * N, scratch, E_A + (t - 1) * N, idx_ss, w_ss, Pi, n_e, n_a);
+    }
+
+    const double h = hdr->h_fd;
+    const double inv_h = 1.0 / h;
+
+    /* Backward impulse helper for r (shock_idx=0) and Y (shock_idx=1) */
+    for (int shock_idx = 0; shock_idx < 2; ++shock_idx) {
+        double *dC_dir = (shock_idx == 0) ? dC_r : dC_Y;
+        double *dA_dir = (shock_idx == 0) ? dA_r : dA_Y;
+        double *dD_buf = (shock_idx == 0) ? dD_r : dD_Y;
+
+        memcpy(Va_tmp, Va_ss, N * sizeof(double));
+        for (size_t s = 0; s < T; ++s) {
+            double r_s = hdr->r_ss + ((s == 0 && shock_idx == 0) ? h : 0.0);
+            double Z_s = hdr->Z_ss + ((s == 0 && shock_idx == 1) ? h : 0.0);
+            egm_step(D_tmp, a_tmp, c_tmp, scratch, Va_tmp, a_grid, e_grid, Pi, n_e, n_a, hdr->beta, r_s, Z_s);
+            memcpy(Va_tmp, D_tmp, N * sizeof(double));
+
+            double dc = 0.0, da = 0.0;
+            for (size_t k = 0; k < N; ++k) {
+                dc += D_ss[k] * (c_tmp[k] - c_ss[k]);
+                da += D_ss[k] * (a_tmp[k] - a_ss[k]);
+            }
+            dC_dir[s] = dc * inv_h;
+            dA_dir[s] = da * inv_h;
+
+            get_lottery(idx_tmp, w_tmp, a_tmp, a_grid, n_e, n_a);
+            forward_step(D_tmp, scratch, D_ss, idx_tmp, w_tmp, PiT, n_e, n_a);
+            double *dst = dD_buf + s * N;
+            for (size_t k = 0; k < N; ++k) {
+                dst[k] = (D_tmp[k] - D_ss[k]) * inv_h;
+            }
+        }
+    }
+
+    build_fake_news_and_J(F_tmp, J_Cr, dC_r, E_C, dD_r, T, N);
+    build_fake_news_and_J(F_tmp, J_Ar, dA_r, E_A, dD_r, T, N);
+    build_fake_news_and_J(F_CY,  J_CY, dC_Y, E_C, dD_Y, T, N);
+    build_fake_news_and_J(F_tmp, J_AY, dA_Y, E_A, dD_Y, T, N);
+
+    uint64_t t2 = read_cntvct();
+
+    /* ---------- STAGE 3: General Equilibrium Linearized 1-Asset HANK LU Solve ---------- */
+    for (size_t i = 0; i < T; ++i) {
+        for (size_t j = 0; j < T; ++j) {
+            H_U[i * T + j] = (i == j ? 1.0 : 0.0) - J_CY[i * T + j];
+        }
+    }
+    if (lu_factorize(H_U, piv, T) != 0) {
+        fprintf(stderr, "Singular H_U matrix\n");
+        return 3;
+    }
+
+    /* Monetary RHS: (J_Cr - B_ss * J_CY) @ dr_mon */
+    matvec(rhs_mon, J_Cr, dr_mon, T);
+    matvec(vec_tmp, J_CY, dr_mon, T);
+    for (size_t i = 0; i < T; ++i) rhs_mon[i] -= hdr->B_ss * vec_tmp[i];
+    lu_solve(dY_mon, H_U, piv, rhs_mon, T);
+
+    /* Asset response to monetary shock: J_Ar @ dr_mon + J_AY @ (dY_mon - B_ss * dr_mon) */
+    matvec(dA_mon, J_Ar, dr_mon, T);
+    for (size_t i = 0; i < T; ++i) vec_tmp[i] = dY_mon[i] - hdr->B_ss * dr_mon[i];
+    matvec(rhs_fisc, J_AY, vec_tmp, T); /* temp buffer */
+    for (size_t i = 0; i < T; ++i) dA_mon[i] += rhs_fisc[i];
+
+    /* Fiscal RHS: J_CY @ neg_dT */
+    matvec(rhs_fisc, J_CY, neg_dT, T);
+    lu_solve(dY_fisc, H_U, piv, rhs_fisc, T);
+
+    /* Asset response to fiscal shock: J_AY @ (dY_fisc + neg_dT) */
+    for (size_t i = 0; i < T; ++i) vec_tmp[i] = dY_fisc[i] + neg_dT[i];
+    matvec(dA_fisc, J_AY, vec_tmp, T);
+
+    uint64_t t3 = read_cntvct();
+
+    /* Write binary output */
+    OutputHeader out_hdr;
+    out_hdr.magic = OUTPUT_MAGIC;
+    out_hdr.n_a = n_a;
+    out_hdr.n_e = n_e;
+    out_hdr.T = T;
+    out_hdr.egm_iters = egm_iters;
+    out_hdr.dist_iters = dist_iters;
+    out_hdr.ticks_total = t3 - t0;
+    out_hdr.cntfrq_hz = cntfrq;
+    out_hdr.ticks_ss = t1 - t0;
+    out_hdr.ticks_fn = t2 - t1;
+    out_hdr.ticks_ge = t3 - t2;
+    out_hdr.A_ss = A_ss;
+    out_hdr.C_ss = C_ss;
+    out_hdr.mpc_impact = J_CY[0];
+    out_hdr.dY_mon_0 = dY_mon[0];
+    out_hdr.dY_fisc_0 = dY_fisc[0];
+
+    FILE *fp = fopen(argv[2], "wb");
+    if (!fp) {
+        perror("fopen output");
+        return 4;
+    }
+    fwrite(&out_hdr, sizeof(out_hdr), 1, fp);
+    fwrite(a_ss, sizeof(double), N, fp);
+    fwrite(c_ss, sizeof(double), N, fp);
+    fwrite(D_ss, sizeof(double), N, fp);
+    fwrite(F_CY, sizeof(double), T * T, fp);
+    fwrite(J_Cr, sizeof(double), T * T, fp);
+    fwrite(J_Ar, sizeof(double), T * T, fp);
+    fwrite(J_CY, sizeof(double), T * T, fp);
+    fwrite(J_AY, sizeof(double), T * T, fp);
+    fwrite(dY_mon, sizeof(double), T, fp);
+    fwrite(dA_mon, sizeof(double), T, fp);
+    fwrite(dY_fisc, sizeof(double), T, fp);
+    fwrite(dA_fisc, sizeof(double), T, fp);
+    fclose(fp);
+
+    double ms_tot = (double)(t3 - t0) * 1000.0 / (double)cntfrq;
+    double ms_ss  = (double)(t1 - t0) * 1000.0 / (double)cntfrq;
+    double ms_fn  = (double)(t2 - t1) * 1000.0 / (double)cntfrq;
+    double ms_ge  = (double)(t3 - t2) * 1000.0 / (double)cntfrq;
+
+    printf("A_ss       = %.17g\n", A_ss);
+    printf("C_ss       = %.17g\n", C_ss);
+    printf("MPC_0      = %.17g\n", J_CY[0]);
+    printf("J_Cr_0_0   = %.17g\n", J_Cr[0]);
+    printf("J_CY_10_10 = %.17g\n", J_CY[10 * T + 10]);
+    printf("dY_mon_0   = %.17g\n", dY_mon[0]);
+    printf("dY_fisc_0  = %.17g\n", dY_fisc[0]);
+    printf("ticks      = %llu (freq=%llu Hz, total=%.3f ms, ss=%.3f ms, fn=%.3f ms, ge=%.3f ms)\n",
+           (unsigned long long)(t3 - t0),
+           (unsigned long long)cntfrq,
+           ms_tot, ms_ss, ms_fn, ms_ge);
+
+    munmap(mapped, (size_t)st.st_size);
+    return 0;
+}

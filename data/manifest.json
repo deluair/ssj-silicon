@@ -1,0 +1,84 @@
+{
+  "schema_version": "1.0",
+  "data_provenance": "PUBLISHED_THEORETICAL_CALIBRATION_NOT_RAW_MICRODATA",
+  "disclaimer": "This dataset contains deterministic grids, Markov transitions, and shock sequences for the published Auclert, Bardoczy, Rognlie & Straub (2021, Econometrica) 1-Asset HANK incomplete-markets household calibration. It is NOT raw empirical household survey microdata.",
+  "primary_citation": {
+    "authors": "Auclert, Adrien; Bardoczy, Bence; Rognlie, Matthew; Straub, Ludwig",
+    "year": 2021,
+    "title": "Using the Sequence-Space Jacobian to Solve and Estimate Heterogeneous-Agent Models",
+    "journal": "Econometrica",
+    "volume": 89,
+    "issue": 5,
+    "pages": "2375-2408",
+    "doi": "10.3982/ECTA17434",
+    "url": "https://doi.org/10.3982/ECTA17434",
+    "reference_implementation_url": "https://github.com/shade-econ/sequence-jacobian"
+  },
+  "secondary_citations": [
+    {
+      "authors": "Carroll, Christopher D.",
+      "year": 2006,
+      "title": "The Method of Endogenous Gridpoints for Solving Dynamic Stochastic Optimization Problems",
+      "journal": "Economics Letters",
+      "volume": 91,
+      "issue": 3,
+      "pages": "312-320",
+      "doi": "10.1016/j.econlet.2005.09.013"
+    },
+    {
+      "authors": "Young, Eric R.",
+      "year": 2010,
+      "title": "Solving the Incomplete Markets Model with Aggregate Uncertainty Using the Krusell-Smith Algorithm and Non-Stochastic Simulations",
+      "journal": "Journal of Economic Dynamics and Control",
+      "volume": 34,
+      "issue": 1,
+      "pages": "36-41",
+      "doi": "10.1016/j.jedc.2008.11.010"
+    },
+    {
+      "authors": "Rouwenhorst, K. Geert",
+      "year": 1995,
+      "title": "Asset Pricing Implications of Equilibrium Business Cycle Models",
+      "book": "Frontiers of Business Cycle Research (ed. T. F. Cooley), Princeton University Press"
+    }
+  ],
+  "calibration_parameters": {
+    "n_a": 128,
+    "n_e": 7,
+    "T": 200,
+    "a_min": 0.0,
+    "a_max": 500.0,
+    "asset_grid_type": "double_exponential_abrs",
+    "rho_e": 0.966,
+    "sigma_e": 0.5,
+    "sigma_crra": 1.0,
+    "r_ss": 0.005,
+    "Y_ss": 1.0,
+    "B_ss": 1.4,
+    "Z_ss": 0.993,
+    "beta_calibrated": 0.9820214183557082,
+    "tol_egm": 1e-13,
+    "tol_dist": 1e-13,
+    "h_fd": 0.0001,
+    "mon_shock_impact_quarterly": -0.0025,
+    "mon_shock_persistence": 0.7,
+    "fisc_debt_impact_gdp": 0.01,
+    "fisc_debt_persistence": 0.8
+  },
+  "steady_state_verification": {
+    "A_ss": 1.3999999999999928,
+    "C_ss": 0.9999999999984889,
+    "walras_residual_C_minus_Y": -1.5111245588173006e-12,
+    "asset_market_residual_A_minus_B": -7.105427357601002e-15,
+    "egm_iterations": 441,
+    "dist_iterations": 509
+  },
+  "files": [
+    {
+      "path": "data/abrs_hank_input.bin",
+      "bytes": 5248,
+      "sha256": "6c9fe89952a17b213903422c8dcf96aec4587a8b8ec3e6678556b0dbfd6c63c0",
+      "format": "little-endian 128B header + contiguous IEEE-754 float64 arrays"
+    }
+  ]
+}
