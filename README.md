@@ -166,3 +166,17 @@ python3 scripts/make_visuals.py
    - **General DAG models (`sequence-jacobian`):** Multi-block models (2-asset HANK with illiquid capital, endogenous labor, sticky-wage NKPC + Taylor rule, or nonlinear transition paths) belong in a general DAG composer like `sequence-jacobian`, where Python expressiveness beats hand-emitted machine code for model iteration.
 3. **Enforced Runtime Input & Numerical Safety Guards:** Both `dist/ssj_arm64` and the C baselines validate mapped file length against overflow-checked header dimensions (`n_a in [4, 65536]` even, `n_e in [1, 1024]`, `T in [12, 4096]` even, `N <= 1,048,576`, finite positive `beta`, `tol_egm`, `tol_dist`, `h_fd`), check anonymous `mmap` / allocation failure (exit 6), reject non-convergent EGM/distribution runs or NaN iterates (exits 7/8), reject singular or NaN LU pivots (`!(fabs(piv) > 1e-14)`, exit 3), and guard `_print_f64_17` against NaN/`±Inf`. All guards are verified with timeout tests in `tests/test_parity.py`.
 4. **macOS Apple Silicon Only:** The Mach-O container, ad-hoc SHA-256 `LC_CODE_SIGNATURE`, and XNU `svc #0x80` syscall numbers target `arm64-apple-darwin` exclusively.
+
+---
+
+## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
+
+> **Empirical Verdict (ssj-silicon):** **Borderline (`1.13×` vs matched NEON-C / LLVM) — Rust / C with explicit NEON intrinsics is usually more pragmatic.** Hand-emitted 4×4 NEON Fake-News contraction beats strict-FP64 NEON-C by 1.13× (1.05× vs -ffast-math) with exact IEEE parity and 34.7× faster cold solves than Numba JIT. Pure raw ARM64+NEON earns a genuine `+13%` single-core edge and a `16,630 B` zero-import binary, while Rust/C + NEON intrinsics captures ~`88%` of the throughput with compile-time memory safety, `x86_64`/Linux portability, and trivial multi-threading.
+
+| Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
+| :--- | :--- | :--- | :--- | :--- |
+| **Primary Workload** (`Auclert et al. HANK SSJ Fake-News GE (strict FP64)`) | **`9.881 ms`** (`1.00×`) | `11.133 ms` (**`1.13×`**) | `36.026 ms` (`3.65×`) | 28.808 ms (Numba warm) (`2.9×` vs Numba SSJ warm (34.7× cold)) |
+| **Binary Footprint & Imports** | **`16,630 B`**, `222` NEON/Q ops, **`0` libc/libm imports** | `50,936 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
+
+*Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
