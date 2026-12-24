@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Formal multi-trial benchmark & parity harness for ssj-silicon.
+"""Formal equal-trial interleaved benchmark & parity harness for ssj-silicon.
 
-Measures both compute-only (internal cntvct_el0/cntfrq_el0 or perf_counter_ns) and
-end-to-end wall-clock latency across:
-  1. dist/ssj_arm64                 (Raw ARM64 + 128-bit NEON machine code, 0 libc/libm)
-  2. baselines/c/ssj_c              (Matched algorithm, clang -O3 -mcpu=native, strict FP64)
-  3. baselines/python/ssj_oracle.py (Independent Python NumPy/SciPy + Accelerate BLAS)
-  4. Official sequence-jacobian     (Numba LLVM JIT warm & cold, if cached in uv)
+Measures both compute-only (serialized `isb; mrs cntvct_el0` / `cntfrq_el0` or `perf_counter_ns`)
+and end-to-end wall-clock latency across 15 post-warmup trials for ALL implementations:
+  1. dist/ssj_arm64                 (Raw ARM64 4x4 NEON machine code, 16.2 KiB, 0 libc/libm calls)
+  2. baselines/c/ssj_c_simd_fast    (Matched 4x4 NEON-intrinsics C, clang -O3 -mcpu=native -ffast-math)
+  3. baselines/c/ssj_c_simd         (Matched 4x4 NEON-intrinsics C, clang -O3 -mcpu=native, strict FP64)
+  4. baselines/c/ssj_c_fast         (1x4 column-unrolled C, clang -O3 -mcpu=native -ffast-math)
+  5. baselines/c/ssj_c              (1x4 column-unrolled C, clang -O3 -mcpu=native, strict FP64)
+  6. Official sequence-jacobian     (Numba LLVM JIT, 15 warm solves + cold JIT, both C & A GE IRFs)
+  7. baselines/python/ssj_oracle.py (Independent Python NumPy/SciPy + Accelerate BLAS, 15 trials)
 
-Writes authoritative results to data/benchmark_results.json.
+Native binaries are interleaved per trial to equalize thermal and frequency drift.
+Writes authoritative receipts to data/benchmark_results.json.
 """
 
 from __future__ import annotations
@@ -29,6 +33,23 @@ sys.path.insert(0, str(ROOT))
 
 from baselines.python.ssj_oracle import load_input, load_output, solve_ssj_python
 
+TRIALS = 15
+WARMUP = 3
+TENSOR_NAMES = [
+    "a_ss",
+    "c_ss",
+    "D_ss",
+    "F_CY",
+    "J_Cr",
+    "J_Ar",
+    "J_CY",
+    "J_AY",
+    "dY_mon",
+    "dA_mon",
+    "dY_fisc",
+    "dA_fisc",
+]
+
 
 def _sysctl(key: str) -> str:
     try:
@@ -37,44 +58,74 @@ def _sysctl(key: str) -> str:
         return "unknown"
 
 
-def _bench_binary(cmd_bin: pathlib.Path, inp_path: pathlib.Path, warmup: int = 3, trials: int = 15) -> dict:
+def _compiler_version() -> str:
+    try:
+        return subprocess.check_output(["clang", "--version"], text=True).splitlines()[0].strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _bench_native_interleaved(
+    bins: dict[str, pathlib.Path],
+    inp_path: pathlib.Path,
+    warmup: int = WARMUP,
+    trials: int = TRIALS,
+) -> tuple[dict[str, dict], dict[str, object]]:
+    """Run equal-trial interleaved benchmarks across all native binaries."""
     with tempfile.TemporaryDirectory() as td:
-        out_path = pathlib.Path(td) / "out.bin"
-        cmd = [str(cmd_bin), str(inp_path), str(out_path)]
+        td_p = pathlib.Path(td)
+        out_paths = {name: td_p / f"{name}.bin" for name in bins}
+
+        # Warmup each binary
         for _ in range(warmup):
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+            for name, bpath in bins.items():
+                subprocess.run([str(bpath), str(inp_path), str(out_paths[name])], check=True, stdout=subprocess.DEVNULL)
 
-        wall_ms, comp_ms, ss_ms, fn_ms, ge_ms = [], [], [], [], []
-        last_out = None
-        for _ in range(trials):
-            t0 = time.perf_counter()
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
-            t1 = time.perf_counter()
-            o = load_output(out_path)
-            last_out = o
-            freq = float(o.cntfrq_hz)
-            wall_ms.append((t1 - t0) * 1e3)
-            comp_ms.append(o.ticks_total * 1e3 / freq)
-            ss_ms.append(o.ticks_ss * 1e3 / freq)
-            fn_ms.append(o.ticks_fn * 1e3 / freq)
-            ge_ms.append(o.ticks_ge * 1e3 / freq)
+        wall_ms = {name: [] for name in bins}
+        comp_ms = {name: [] for name in bins}
+        ss_ms = {name: [] for name in bins}
+        fn_ms = {name: [] for name in bins}
+        ge_ms = {name: [] for name in bins}
+        last_outs: dict[str, object] = {}
 
-        assert last_out is not None
-        return {
-            "trials": trials,
-            "cntfrq_hz": int(last_out.cntfrq_hz),
-            "compute_ms_median": statistics.median(comp_ms),
-            "compute_ms_min": min(comp_ms),
-            "compute_ms_p90": sorted(comp_ms)[int(0.9 * (trials - 1))],
-            "wall_ms_median": statistics.median(wall_ms),
-            "ss_ms_median": statistics.median(ss_ms),
-            "fn_ms_median": statistics.median(fn_ms),
-            "ge_ms_median": statistics.median(ge_ms),
-            "output": last_out,
-        }
+        # Interleaved timed trials (rotate order each round to prevent systematic ordering bias)
+        names_list = list(bins.keys())
+        for r in range(trials):
+            order = names_list[r % len(names_list) :] + names_list[: r % len(names_list)]
+            for name in order:
+                cmd = [str(bins[name]), str(inp_path), str(out_paths[name])]
+                t0 = time.perf_counter()
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+                t1 = time.perf_counter()
+                o = load_output(out_paths[name])
+                last_outs[name] = o
+                freq = float(o.cntfrq_hz)
+                wall_ms[name].append((t1 - t0) * 1e3)
+                comp_ms[name].append(o.ticks_total * 1e3 / freq)
+                ss_ms[name].append(o.ticks_ss * 1e3 / freq)
+                fn_ms[name].append(o.ticks_fn * 1e3 / freq)
+                ge_ms[name].append(o.ticks_ge * 1e3 / freq)
+
+        results: dict[str, dict] = {}
+        for name in bins:
+            o = last_outs[name]
+            cs = sorted(comp_ms[name])
+            results[name] = {
+                "trials": trials,
+                "interleaved": True,
+                "cntfrq_hz": int(o.cntfrq_hz),
+                "compute_ms_median": statistics.median(comp_ms[name]),
+                "compute_ms_min": cs[0],
+                "compute_ms_p90": cs[int(0.9 * (trials - 1))],
+                "wall_ms_median": statistics.median(wall_ms[name]),
+                "ss_ms_median": statistics.median(ss_ms[name]),
+                "fn_ms_median": statistics.median(fn_ms[name]),
+                "ge_ms_median": statistics.median(ge_ms[name]),
+            }
+        return results, last_outs
 
 
-def _bench_python(inp_path: pathlib.Path, warmup: int = 1, trials: int = 7) -> dict:
+def _bench_python(inp_path: pathlib.Path, warmup: int = WARMUP, trials: int = TRIALS) -> tuple[dict, object]:
     inp = load_input(inp_path)
     for _ in range(warmup):
         solve_ssj_python(inp)
@@ -89,9 +140,9 @@ def _bench_python(inp_path: pathlib.Path, warmup: int = 1, trials: int = 7) -> d
         fn_ms.append(t["fn_ms"])
         ge_ms.append(t["ge_ms"])
 
-    # End-to-end subprocess wall clock (3 trials)
+    # End-to-end subprocess wall clock (5 trials)
     wall_ms = []
-    for _ in range(3):
+    for _ in range(5):
         t0 = time.perf_counter()
         subprocess.run(
             [sys.executable, str(ROOT / "baselines" / "python" / "ssj_oracle.py"), str(inp_path)],
@@ -101,19 +152,23 @@ def _bench_python(inp_path: pathlib.Path, warmup: int = 1, trials: int = 7) -> d
         wall_ms.append((time.perf_counter() - t0) * 1e3)
 
     assert last_out is not None
-    return {
-        "trials": trials,
-        "compute_ms_median": statistics.median(comp_ms),
-        "compute_ms_min": min(comp_ms),
-        "wall_ms_median": statistics.median(wall_ms),
-        "ss_ms_median": statistics.median(ss_ms),
-        "fn_ms_median": statistics.median(fn_ms),
-        "ge_ms_median": statistics.median(ge_ms),
-        "output": last_out,
-    }
+    cs = sorted(comp_ms)
+    return (
+        {
+            "trials": trials,
+            "compute_ms_median": statistics.median(comp_ms),
+            "compute_ms_min": cs[0],
+            "compute_ms_p90": cs[int(0.9 * (trials - 1))],
+            "wall_ms_median": statistics.median(wall_ms),
+            "ss_ms_median": statistics.median(ss_ms),
+            "fn_ms_median": statistics.median(fn_ms),
+            "ge_ms_median": statistics.median(ge_ms),
+        },
+        last_out,
+    )
 
 
-def _bench_sequence_jacobian(inp_path: pathlib.Path, arm_out_path: pathlib.Path) -> dict | None:
+def _bench_sequence_jacobian(inp_path: pathlib.Path, arm_out_path: pathlib.Path, trials: int = TRIALS) -> dict | None:
     cmd = [
         "uv",
         "run",
@@ -132,111 +187,153 @@ def _bench_sequence_jacobian(inp_path: pathlib.Path, arm_out_path: pathlib.Path)
         str(ROOT / "baselines" / "python" / "sj_package_oracle.py"),
         str(inp_path),
         str(arm_out_path),
+        str(trials),
     ]
     try:
         t0 = time.perf_counter()
         proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
-        wall = (time.perf_counter() - t0) * 1e3
+        process_wall_ms = (time.perf_counter() - t0) * 1e3
     except (OSError, subprocess.SubprocessError):
         return None
-    cold_ms = warm_ms = worst_abs = None
-    dY_mon_err = dY_fisc_err = a_ss_err = None
     for line in proc.stdout.splitlines():
-        if "cold (with Numba JIT):" in line:
-            cold_ms = float(line.split(":")[1].strip().split()[0])
-        elif "warm median (Numba):" in line:
-            warm_ms = float(line.split(":")[1].strip().split()[0])
-        elif "WORST_ABS =" in line:
-            worst_abs = float(line.split("=")[1].strip())
-        elif "a_ss" in line and "max_abs=" in line:
-            a_ss_err = float(line.split("max_abs=")[1].split(",")[0])
-        elif "dY_mon" in line and "max_abs=" in line:
-            dY_mon_err = float(line.split("max_abs=")[1].split(",")[0])
-        elif "dY_fisc" in line and "max_abs=" in line:
-            dY_fisc_err = float(line.split("max_abs=")[1].split(",")[0])
-    return {
-        "cold_ms": cold_ms,
-        "warm_compute_ms_median": warm_ms,
-        "end_to_end_script_wall_ms": wall,
-        "a_ss_max_abs": a_ss_err,
-        "dY_mon_max_abs": dY_mon_err,
-        "dY_fisc_max_abs": dY_fisc_err,
-        "jacobian_worst_abs_vs_sj": worst_abs,
-    }
+        if line.startswith("SJ_JSON:"):
+            payload = json.loads(line[len("SJ_JSON:") :])
+            payload["uv_script_total_wall_ms"] = process_wall_ms
+            return payload
+    return None
 
 
-def _parity_table(a_out, b_out) -> dict[str, dict[str, float]]:
-    names = ["a_ss", "c_ss", "D_ss", "F_CY", "J_Cr", "J_Ar", "J_CY", "J_AY", "dY_mon", "dA_mon", "dY_fisc", "dA_fisc"]
-    res = {}
-    for n in names:
+def _parity_table(a_out, b_out) -> dict[str, dict[str, float | None]]:
+    """Compute max_abs, true l_inf relative error (max|a-b|/max(|b|, 1e-15)), and scale-normalized error."""
+    res: dict[str, dict[str, float | None]] = {}
+    for n in TENSOR_NAMES:
         a = getattr(a_out, n)
         b = getattr(b_out, n)
         max_abs = float(np.max(np.abs(a - b)))
-        denom = max(1.0, float(np.max(np.abs(b))))
-        res[n] = {"max_abs": max_abs, "max_rel": max_abs / denom}
+        max_b = float(np.max(np.abs(b)))
+        # dA_mon is identically zero in equilibrium (Walras' Law); relative error is undefined
+        rel_linf = None if n == "dA_mon" else max_abs / max(max_b, 1e-15)
+        norm_rel = max_abs / max(1.0, max_b)
+        res[n] = {
+            "max_abs": max_abs,
+            "rel_linf": rel_linf,
+            "norm_rel": norm_rel,
+            "ref_max_abs": max_b,
+        }
     return res
 
 
 def main() -> int:
     inp_path = ROOT / "data" / "abrs_hank_input.bin"
     arm_bin = ROOT / "dist" / "ssj_arm64"
-    c_bin = ROOT / "baselines" / "c" / "ssj_c"
+    c_1x4_bin = ROOT / "baselines" / "c" / "ssj_c"
+    c_1x4_fast_bin = ROOT / "baselines" / "c" / "ssj_c_fast"
+    c_simd_bin = ROOT / "baselines" / "c" / "ssj_c_simd"
+    c_simd_fast_bin = ROOT / "baselines" / "c" / "ssj_c_simd_fast"
 
-    arm_res = _bench_binary(arm_bin, inp_path, warmup=3, trials=15)
-    c_res = _bench_binary(c_bin, inp_path, warmup=3, trials=15)
-    py_res = _bench_python(inp_path, warmup=1, trials=7)
+    # Ensure all 4 C binaries are compiled with current compiler flags
+    subprocess.run(
+        ["clang", "-O3", "-mcpu=native", "-Wall", "-Wextra", "-o", str(c_1x4_bin), str(ROOT / "baselines/c/ssj_c.c"), "-lm"],
+        check=True,
+    )
+    subprocess.run(
+        ["clang", "-O3", "-mcpu=native", "-ffast-math", "-Wall", "-Wextra", "-o", str(c_1x4_fast_bin), str(ROOT / "baselines/c/ssj_c.c"), "-lm"],
+        check=True,
+    )
+    subprocess.run(
+        ["clang", "-O3", "-mcpu=native", "-Wall", "-Wextra", "-o", str(c_simd_bin), str(ROOT / "baselines/c/ssj_c_simd.c"), "-lm"],
+        check=True,
+    )
+    subprocess.run(
+        ["clang", "-O3", "-mcpu=native", "-ffast-math", "-Wall", "-Wextra", "-o", str(c_simd_fast_bin), str(ROOT / "baselines/c/ssj_c_simd.c"), "-lm"],
+        check=True,
+    )
 
-    # Optional C -ffast-math reference (for honest Scope/Limitations comparison)
-    c_fast_ms = None
+    native_bins = {
+        "arm64_neon": arm_bin,
+        "c_neon4x4_fastmath": c_simd_fast_bin,
+        "c_neon4x4_o3": c_simd_bin,
+        "c_1x4_fastmath": c_1x4_fast_bin,
+        "c_1x4_o3": c_1x4_bin,
+    }
+    native_res, native_outs = _bench_native_interleaved(native_bins, inp_path, warmup=WARMUP, trials=TRIALS)
+    py_res, py_out = _bench_python(inp_path, warmup=WARMUP, trials=TRIALS)
+
     with tempfile.TemporaryDirectory() as td:
-        cf_bin = pathlib.Path(td) / "ssj_c_fast"
-        subprocess.run(
-            ["clang", "-O3", "-mcpu=native", "-ffast-math", "-o", str(cf_bin), str(ROOT / "baselines/c/ssj_c.c"), "-lm"],
-            check=True,
-        )
-        cf_res = _bench_binary(cf_bin, inp_path, warmup=2, trials=9)
-        c_fast_ms = {
-            "compute_ms_median": cf_res["compute_ms_median"],
-            "fn_ms_median": cf_res["fn_ms_median"],
-            "wall_ms_median": cf_res["wall_ms_median"],
-        }
-
         arm_out_tmp = pathlib.Path(td) / "arm_out.bin"
         subprocess.run([str(arm_bin), str(inp_path), str(arm_out_tmp)], check=True, stdout=subprocess.DEVNULL)
-        sj_res = _bench_sequence_jacobian(inp_path, arm_out_tmp)
+        sj_res = _bench_sequence_jacobian(inp_path, arm_out_tmp, trials=TRIALS)
 
-    arm_out = arm_res.pop("output")
-    c_out = c_res.pop("output")
-    py_out = py_res.pop("output")
+    arm_out = native_outs["arm64_neon"]
+    c_simd_out = native_outs["c_neon4x4_o3"]
+    c_simd_fast_out = native_outs["c_neon4x4_fastmath"]
+    c_1x4_out = native_outs["c_1x4_o3"]
 
-    parity_vs_c = _parity_table(arm_out, c_out)
+    parity_vs_c_simd = _parity_table(arm_out, c_simd_out)
+    parity_vs_c_simd_fast = _parity_table(arm_out, c_simd_fast_out)
+    parity_vs_c_1x4 = _parity_table(arm_out, c_1x4_out)
     parity_vs_py = _parity_table(arm_out, py_out)
 
-    worst_abs_c = max(v["max_abs"] for v in parity_vs_c.values())
-    worst_rel_c = max(v["max_rel"] for v in parity_vs_c.values())
+    worst_abs_c_simd = max(v["max_abs"] for v in parity_vs_c_simd.values())
+    worst_rel_linf_c_simd = max(v["rel_linf"] for v in parity_vs_c_simd.values() if v["rel_linf"] is not None)
+    worst_abs_c_simd_fast = max(v["max_abs"] for v in parity_vs_c_simd_fast.values())
+    worst_abs_c_1x4 = max(v["max_abs"] for v in parity_vs_c_1x4.values())
     worst_abs_py = max(v["max_abs"] for v in parity_vs_py.values())
-    worst_rel_py = max(v["max_rel"] for v in parity_vs_py.values())
+    worst_rel_linf_py = max(v["rel_linf"] for v in parity_vs_py.values() if v["rel_linf"] is not None)
+    worst_norm_rel_py = max(v["norm_rel"] for v in parity_vs_py.values())
 
     # Count NEON opcodes via otool
     dis = subprocess.check_output(["otool", "-tvj", str(arm_bin)], text=True)
     neon_lines = [ln for ln in dis.splitlines() if (".2d" in ln or ".16b" in ln)]
     instr_lines = [ln for ln in dis.splitlines() if ln.startswith("00000001")]
 
-    # Walras check in GE
+    # Economic & full-horizon Walras checks
     inp = load_input(inp_path)
     dB_fisc = 0.01 * (0.8 ** np.arange(inp.T))
+    walras_mon_all = float(np.max(np.abs(arm_out.dA_mon)))
+    walras_mon_argmax = int(np.argmax(np.abs(arm_out.dA_mon)))
+    walras_fisc_all = float(np.max(np.abs(arm_out.dA_fisc - dB_fisc)))
+    walras_fisc_argmax = int(np.argmax(np.abs(arm_out.dA_fisc - dB_fisc)))
     walras_mon_100 = float(np.max(np.abs(arm_out.dA_mon[:100])))
     walras_fisc_100 = float(np.max(np.abs(arm_out.dA_fisc[:100] - dB_fisc[:100])))
 
-    # Fake-News GEMM FLOPs: 4 * (T-1) * T * N * 2
+    # Constrained household share (a' == a_min) vs stationary mass at lowest current asset point (a == a_min)
+    constrained_policy_share = float(np.sum(arm_out.D_ss[arm_out.a_ss <= inp.a_grid[0]]))
+    zero_current_asset_mass = float(np.sum(arm_out.D_ss[:, 0]))
+
+    # Fake-News GEMM FLOPs: 4 * (T-1) * T * N * 2 (divided by total Stage-2 time = Stage-2 effective rate)
     fn_gemm_flops = 4 * (inp.T - 1) * inp.T * (inp.n_e * inp.n_a) * 2
-    fn_gflops_arm = fn_gemm_flops / (arm_res["fn_ms_median"] * 1e6)
+    arm_ms = native_res["arm64_neon"]["compute_ms_median"]
+    stage2_effective_gflops_arm = fn_gemm_flops / (native_res["arm64_neon"]["fn_ms_median"] * 1e6)
+
+    parity_class = (
+        "A"
+        if (
+            worst_abs_c_simd < 1e-13
+            and worst_abs_c_1x4 < 1e-13
+            and worst_abs_py < 1e-10
+            and worst_rel_linf_py < 1e-9
+        )
+        else "B"
+    )
 
     summary = {
         "hardware": {
             "cpu": _sysctl("machdep.cpu.brand_string"),
             "ncpu": _sysctl("hw.ncpu"),
             "os": platform.platform(),
+            "compiler": _compiler_version(),
+        },
+        "methodology": {
+            "trials_per_implementation": TRIALS,
+            "warmup_runs": WARMUP,
+            "native_trials_interleaved": True,
+            "timer_note": (
+                "All native binaries serialize timing with `isb; mrs cntvct_el0` and divide by `cntfrq_el0`. "
+                "dist/ssj_arm64 declares LC_BUILD_VERSION macOS 14.0 (XNU exposes legacy 24 MHz counter scale), "
+                "while Clang-compiled binaries target the host SDK (1 GHz ARMv8.6 counter). Both convert to physical "
+                "milliseconds identically via `ticks * 1e3 / cntfrq_hz`."
+            ),
         },
         "binary": {
             "path": "dist/ssj_arm64",
@@ -245,47 +342,65 @@ def main() -> int:
             "neon_vector_instruction_count": len(neon_lines),
         },
         "economics": {
+            "model_label": "ABRS-style Log-Utility Fixed-Income Rigid-Price 1-Asset HANK Specialization",
             "A_ss": arm_out.A_ss,
+            "B_ss": inp.B_ss,
+            "asset_market_residual_abs": abs(arm_out.A_ss - inp.B_ss),
             "C_ss": arm_out.C_ss,
             "walras_ss": arm_out.C_ss - 1.0,
             "egm_iters": arm_out.egm_iters,
             "dist_iters": arm_out.dist_iters,
             "mpc_impact": arm_out.mpc_impact,
-            "hand_to_mouth_share": float(np.sum(arm_out.D_ss[:, 0])),
+            "constrained_policy_share": constrained_policy_share,
+            "zero_current_asset_mass": zero_current_asset_mass,
             "J_Cr_0_0": float(arm_out.J_Cr[0, 0]),
             "J_CY_10_10": float(arm_out.J_CY[10, 10]),
             "dY_mon_0": arm_out.dY_mon_0,
             "dY_fisc_0": arm_out.dY_fisc_0,
             "fiscal_impact_multiplier": arm_out.dY_fisc_0 / 0.01,
+            "walras_ge_mon_max_all_200": walras_mon_all,
+            "walras_ge_mon_argmax": walras_mon_argmax,
+            "walras_ge_fisc_max_all_200": walras_fisc_all,
+            "walras_ge_fisc_argmax": walras_fisc_argmax,
             "walras_ge_mon_max_0_99": walras_mon_100,
             "walras_ge_fisc_max_0_99": walras_fisc_100,
         },
         "benchmarks": {
-            "arm64_neon": arm_res,
-            "c_o3_native": c_res,
-            "c_o3_fastmath": c_fast_ms,
-            "python_numpy": py_res,
+            "arm64_neon": native_res["arm64_neon"],
+            "c_neon4x4_fastmath": native_res["c_neon4x4_fastmath"],
+            "c_neon4x4_o3": native_res["c_neon4x4_o3"],
+            "c_1x4_fastmath": native_res["c_1x4_fastmath"],
+            "c_1x4_o3": native_res["c_1x4_o3"],
             "sequence_jacobian_numba": sj_res,
+            "python_numpy": py_res,
             "fn_gemm_flops": fn_gemm_flops,
-            "arm64_fn_effective_gflops": fn_gflops_arm,
-            "speedup_compute_vs_c_o3": c_res["compute_ms_median"] / arm_res["compute_ms_median"],
-            "speedup_fn_vs_c_o3": c_res["fn_ms_median"] / arm_res["fn_ms_median"],
-            "speedup_compute_vs_c_fastmath": c_fast_ms["compute_ms_median"] / arm_res["compute_ms_median"],
-            "speedup_compute_vs_python": py_res["compute_ms_median"] / arm_res["compute_ms_median"],
-            "speedup_wall_vs_python": py_res["wall_ms_median"] / arm_res["wall_ms_median"],
+            "arm64_stage2_effective_gflops": stage2_effective_gflops_arm,
+            "speedup_compute_vs_c_neon4x4_fastmath": native_res["c_neon4x4_fastmath"]["compute_ms_median"] / arm_ms,
+            "speedup_compute_vs_c_neon4x4_o3": native_res["c_neon4x4_o3"]["compute_ms_median"] / arm_ms,
+            "speedup_compute_vs_c_1x4_fastmath": native_res["c_1x4_fastmath"]["compute_ms_median"] / arm_ms,
+            "speedup_compute_vs_c_1x4_o3": native_res["c_1x4_o3"]["compute_ms_median"] / arm_ms,
+            "speedup_fn_vs_c_1x4_o3": native_res["c_1x4_o3"]["fn_ms_median"] / native_res["arm64_neon"]["fn_ms_median"],
+            "speedup_compute_vs_python": py_res["compute_ms_median"] / arm_ms,
+            "speedup_wall_vs_python": py_res["wall_ms_median"] / native_res["arm64_neon"]["wall_ms_median"],
             "speedup_compute_vs_sj_warm": (
-                sj_res["warm_compute_ms_median"] / arm_res["compute_ms_median"]
+                sj_res["warm_compute_ms_median"] / arm_ms
                 if sj_res and sj_res.get("warm_compute_ms_median")
                 else None
             ),
         },
         "parity": {
-            "parity_class": "A" if (worst_abs_py < 1e-10 and worst_abs_c < 1e-10) else "B",
-            "worst_abs_vs_c": worst_abs_c,
-            "worst_rel_vs_c": worst_rel_c,
+            "parity_class": parity_class,
+            "criteria": "max_abs < 1e-13 vs strict -O3 C (4x4 NEON & 1x4), max_abs < 1e-10 & rel_linf < 1e-9 vs Python NumPy (non-zero tensors)",
+            "worst_abs_vs_c_neon4x4_o3": worst_abs_c_simd,
+            "worst_rel_linf_vs_c_neon4x4_o3": worst_rel_linf_c_simd,
+            "worst_abs_vs_c_neon4x4_fastmath": worst_abs_c_simd_fast,
+            "worst_abs_vs_c_1x4_o3": worst_abs_c_1x4,
             "worst_abs_vs_python": worst_abs_py,
-            "worst_rel_vs_python": worst_rel_py,
-            "vs_c": parity_vs_c,
+            "worst_rel_linf_vs_python": worst_rel_linf_py,
+            "worst_norm_rel_vs_python": worst_norm_rel_py,
+            "vs_c_neon4x4_o3": parity_vs_c_simd,
+            "vs_c_neon4x4_fastmath": parity_vs_c_simd_fast,
+            "vs_c_1x4_o3": parity_vs_c_1x4,
             "vs_python": parity_vs_py,
         },
         "plot_series": {
@@ -303,15 +418,24 @@ def main() -> int:
     out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     b = summary["benchmarks"]
-    print(f"Wrote {out_json}")
+    e = summary["economics"]
+    print(f"Wrote {out_json} (CPU: {summary['hardware']['cpu']}, {TRIALS} interleaved trials)")
     print(f"Binary: {summary['binary']['bytes']} B, {summary['binary']['instruction_count']} instrs, {summary['binary']['neon_vector_instruction_count']} NEON")
-    print(f"ARM64 NEON : {b['arm64_neon']['compute_ms_median']:.3f} ms compute | {b['arm64_neon']['wall_ms_median']:.3f} ms wall (fn={b['arm64_neon']['fn_ms_median']:.3f} ms, {b['arm64_fn_effective_gflops']:.1f} GFLOP/s)")
-    print(f"C -O3      : {b['c_o3_native']['compute_ms_median']:.3f} ms compute | {b['c_o3_native']['wall_ms_median']:.3f} ms wall ({b['speedup_compute_vs_c_o3']:.2f}x slower)")
-    print(f"C fastmath : {b['c_o3_fastmath']['compute_ms_median']:.3f} ms compute ({b['speedup_compute_vs_c_fastmath']:.2f}x slower)")
+    print(f"Constrained policy (a'==a_min): {e['constrained_policy_share']*100:.2f}% | Mass at a==a_min: {e['zero_current_asset_mass']*100:.2f}%")
+    print(f"Full-horizon Walras (t<200): mon={e['walras_ge_mon_max_all_200']:.3e} (t={e['walras_ge_mon_argmax']}), fisc={e['walras_ge_fisc_max_all_200']:.3e} (t={e['walras_ge_fisc_argmax']})")
+    print(f"ARM64 4x4 NEON       : {b['arm64_neon']['compute_ms_median']:.3f} ms compute | {b['arm64_neon']['wall_ms_median']:.3f} ms wall (FN={b['arm64_neon']['fn_ms_median']:.3f} ms, Stage-2 eff={b['arm64_stage2_effective_gflops']:.1f} GFLOP/s)")
+    print(f"4x4 NEON-C fast-math : {b['c_neon4x4_fastmath']['compute_ms_median']:.3f} ms compute ({b['speedup_compute_vs_c_neon4x4_fastmath']:.2f}x slower, FN={b['c_neon4x4_fastmath']['fn_ms_median']:.3f} ms)")
+    print(f"4x4 NEON-C strict O3 : {b['c_neon4x4_o3']['compute_ms_median']:.3f} ms compute ({b['speedup_compute_vs_c_neon4x4_o3']:.2f}x slower, FN={b['c_neon4x4_o3']['fn_ms_median']:.3f} ms)")
+    print(f"1x4 C fast-math      : {b['c_1x4_fastmath']['compute_ms_median']:.3f} ms compute ({b['speedup_compute_vs_c_1x4_fastmath']:.2f}x slower, FN={b['c_1x4_fastmath']['fn_ms_median']:.3f} ms)")
+    print(f"1x4 C strict O3      : {b['c_1x4_o3']['compute_ms_median']:.3f} ms compute ({b['speedup_compute_vs_c_1x4_o3']:.2f}x slower, FN={b['c_1x4_o3']['fn_ms_median']:.3f} ms)")
     if sj_res:
-        print(f"SJ (Numba) : {sj_res['warm_compute_ms_median']:.3f} ms warm | {sj_res['cold_ms']:.1f} ms cold ({b['speedup_compute_vs_sj_warm']:.2f}x slower warm)")
-    print(f"Python NP  : {b['python_numpy']['compute_ms_median']:.3f} ms compute | {b['python_numpy']['wall_ms_median']:.3f} ms wall ({b['speedup_compute_vs_python']:.2f}x slower compute, {b['speedup_wall_vs_python']:.2f}x wall)")
-    print(f"Parity Class {summary['parity']['parity_class']}: max_abs_vs_c={worst_abs_c:.3e}, max_abs_vs_py={worst_abs_py:.3e}")
+        print(f"SJ (Numba, 15 warm)  : {sj_res['warm_compute_ms_median']:.3f} ms warm | {sj_res['cold_ms']:.1f} ms cold ({b['speedup_compute_vs_sj_warm']:.2f}x slower warm)")
+    print(f"Python NumPy (15)    : {b['python_numpy']['compute_ms_median']:.3f} ms compute | {b['python_numpy']['wall_ms_median']:.3f} ms wall ({b['speedup_compute_vs_python']:.2f}x slower)")
+    print(
+        f"Parity Class {summary['parity']['parity_class']}: "
+        f"max_abs_vs_4x4C={worst_abs_c_simd:.3e}, max_abs_vs_1x4C={worst_abs_c_1x4:.3e}, "
+        f"max_abs_vs_py={worst_abs_py:.3e}, worst_rel_linf_vs_py={worst_rel_linf_py:.3e}"
+    )
     return 0
 
 

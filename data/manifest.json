@@ -1,7 +1,8 @@
 {
-  "schema_version": "1.0",
-  "data_provenance": "PUBLISHED_THEORETICAL_CALIBRATION_NOT_RAW_MICRODATA",
-  "disclaimer": "This dataset contains deterministic grids, Markov transitions, and shock sequences for the published Auclert, Bardoczy, Rognlie & Straub (2021, Econometrica) 1-Asset HANK incomplete-markets household calibration. It is NOT raw empirical household survey microdata.",
+  "schema_version": "2.0",
+  "data_provenance": "ABRS_STYLE_THEORETICAL_SPECIALIZATION_NOT_RAW_MICRODATA",
+  "model_classification": "ABRS-style Log-Utility Fixed-Income Rigid-Price 1-Asset HANK Specialization",
+  "disclaimer": "This dataset contains deterministic grids, Markov transitions, and shock sequences for an authors'-own ABRS-style log-utility, fixed-income, rigid-price 1-Asset HANK specialization (Intertemporal Keynesian Cross closure). It is NOT raw empirical household survey microdata, and it is NOT the published ABRS (2021, Econometrica Table B.II / hank.py) endogenous-labor NKPC calibration; exact differences are documented in abrs_table_b2_comparison below.",
   "primary_citation": {
     "authors": "Auclert, Adrien; Bardoczy, Bence; Rognlie, Matthew; Straub, Ludwig",
     "year": 2021,
@@ -13,6 +14,37 @@
     "doi": "10.3982/ECTA17434",
     "url": "https://doi.org/10.3982/ECTA17434",
     "reference_implementation_url": "https://github.com/shade-econ/sequence-jacobian"
+  },
+  "abrs_table_b2_comparison": {
+    "bond_supply_B": {
+      "abrs_published_table_b2": 5.6,
+      "this_repo": 1.4,
+      "note": "ABRS sets B = 5.6 quarterly GDP (1.4 annual GDP); this specialization uses B = 1.4 quarterly GDP (0.35 annual GDP)."
+    },
+    "inverse_eis_sigma": {
+      "abrs_published_table_b2": 2.0,
+      "this_repo": 1.0,
+      "note": "Log utility u'(c) = c^-1 enables exact IEEE-754 fdiv.2d without transcendental pow()."
+    },
+    "labor_supply": {
+      "abrs_published_table_b2": "endogenous (inverse Frisch = 2.0)",
+      "this_repo": "fixed income (no labor block)"
+    },
+    "asset_grid_points_n_a": {
+      "abrs_published_table_b2": 500,
+      "this_repo": 128
+    },
+    "a_max_and_T": {
+      "abrs_published_table_b2": "a_max = 150, T = 300 (hank.ipynb)",
+      "this_repo": "a_max = 500, T = 200"
+    },
+    "asset_grid_helper": {
+      "sequence_jacobian_function": "grids.asset_grid (double-exponential; grids.agrid is pivoted log)"
+    },
+    "ge_closure": {
+      "abrs_published_table_b2": "NKPC + Taylor monetary policy rule",
+      "this_repo": "rigid-price real-rate Intertemporal Keynesian Cross (I - J^{C,Y}) dY = rhs"
+    }
   },
   "secondary_citations": [
     {
@@ -48,7 +80,7 @@
     "T": 200,
     "a_min": 0.0,
     "a_max": 500.0,
-    "asset_grid_type": "double_exponential_abrs",
+    "asset_grid_type": "double_exponential_grids_asset_grid",
     "rho_e": 0.966,
     "sigma_e": 0.5,
     "sigma_crra": 1.0,
@@ -66,10 +98,10 @@
     "fisc_debt_persistence": 0.8
   },
   "steady_state_verification": {
-    "A_ss": 1.3999999999999928,
-    "C_ss": 0.9999999999984889,
-    "walras_residual_C_minus_Y": -1.5111245588173006e-12,
-    "asset_market_residual_A_minus_B": -7.105427357601002e-15,
+    "A_ss": 1.3999999999999868,
+    "C_ss": 0.9999999999984852,
+    "walras_residual_C_minus_Y": -1.5147882947985636e-12,
+    "asset_market_residual_A_minus_B": -1.3100631690576847e-14,
     "egm_iterations": 441,
     "dist_iterations": 509
   },
@@ -77,8 +109,14 @@
     {
       "path": "data/abrs_hank_input.bin",
       "bytes": 5248,
-      "sha256": "6c9fe89952a17b213903422c8dcf96aec4587a8b8ec3e6678556b0dbfd6c63c0",
+      "sha256": "d667c802d7d5959c1c11cba81bb9ab81ae67b5430c6f38601236a64e289139b7",
       "format": "little-endian 128B header + contiguous IEEE-754 float64 arrays"
     }
-  ]
+  ],
+  "binary_artifact": {
+    "path": "dist/ssj_arm64",
+    "bytes": 16630,
+    "sha256": "f82d2ae4e37bb65b17f860a1e310dc7b1785cc800342bb8844bab5113e15d662",
+    "format": "ad-hoc signed standalone macOS ARM64 Mach-O executable (0 libc/libm calls)"
+  }
 }

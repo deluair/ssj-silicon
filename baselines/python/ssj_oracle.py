@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Independent Python NumPy/SciPy reference oracle for ABRS (2021) SSJ + 1-Asset HANK GE.
+"""Independent Python NumPy/SciPy reference oracle for the ABRS-style 1-Asset HANK specialization.
 
 Reads the exact same binary input (`data/abrs_hank_input.bin`) as the ARM64 NEON kernel
-and the matched C baseline, executes:
+and the C baselines, executes:
   1. Steady-state Carroll (2006) EGM + Young (2010) lottery stationary distribution
   2. Auclert-Bardoczy-Rognlie-Straub (2021, Econometrica) Fake-News Algorithm for
      J^{C,r}, J^{A,r}, J^{C,Y}, J^{A,Y}
-  3. General Equilibrium linearized 1-Asset HANK IRF solves (monetary & fiscal transfer)
+  3. General Equilibrium linearized log-utility fixed-income rigid-price 1-Asset HANK
+     Intertemporal Keynesian Cross IRF solves (monetary & fiscal transfer)
 """
 
 from __future__ import annotations
@@ -237,26 +238,34 @@ def solve_ssj_python(inp: SSJInput) -> tuple[SSJOutput, dict[str, float]]:
     c0 = 0.05 * inp.a_grid[None, :] + inp.Z_ss * inp.e_grid[:, None]
     Va = (1.0 + inp.r_ss) / np.maximum(c0, 1e-4)
     egm_iters = 0
+    egm_converged = False
     for it in range(1, inp.max_egm_iter + 1):
         Va_new, a_ss, c_ss = egm_step(Va, inp.a_grid, inp.e_grid, inp.Pi, inp.beta, inp.r_ss, inp.Z_ss)
         err = float(np.max(np.abs(Va_new - Va)))
         Va = Va_new
         egm_iters = it
-        if err < inp.tol_egm:
+        if np.isfinite(err) and err < inp.tol_egm:
+            egm_converged = True
             break
+    if not egm_converged:
+        raise RuntimeError(f"EGM failed to converge within {inp.max_egm_iter} iterations")
     Va_ss = Va
 
     idx_ss, w_ss = get_lottery(a_ss, inp.a_grid)
     D = np.zeros((n_e, n_a), dtype=np.float64)
     D[:, 0] = inp.pi_ss
     dist_iters = 0
+    dist_converged = False
     for dit in range(1, inp.max_dist_iter + 1):
         D_new = forward_step(D, idx_ss, w_ss, inp.PiT)
         derr = float(np.max(np.abs(D_new - D)))
         D = D_new
         dist_iters = dit
-        if derr < inp.tol_dist:
+        if np.isfinite(derr) and derr < inp.tol_dist:
+            dist_converged = True
             break
+    if not dist_converged:
+        raise RuntimeError(f"Stationary distribution failed to converge within {inp.max_dist_iter} iterations")
     D_ss = D
     A_ss = float(np.sum(D_ss * a_ss))
     C_ss = float(np.sum(D_ss * c_ss))

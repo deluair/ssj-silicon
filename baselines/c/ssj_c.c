@@ -1,11 +1,11 @@
 /*
- * Matched-algorithm C baseline for ABRS (2021, Econometrica) Sequence-Space Jacobians,
- * Fake-News Algorithm & 1-Asset HANK General Equilibrium Solve.
+ * 1x4 column-unrolled C baseline for an ABRS-style (Auclert, Bardoczy, Rognlie & Straub 2021)
+ * log-utility, fixed-income, rigid-price 1-Asset HANK Sequence-Space Jacobian specialization.
  *
- * Compiled with: clang -O3 -mcpu=native -o baselines/c/ssj_c baselines/c/ssj_c.c -lm
- * Zero unfair handicaps: idiomatic restrict-qualified FP64 loops over the exact same
- * binary input/output format and internal cntvct_el0/cntfrq_el0 monotonic timer as
- * dist/ssj_arm64.
+ * Compiled as both strict `-O3 -mcpu=native` and `-O3 -mcpu=native -ffast-math`.
+ * For an equally register-blocked 4x4 NEON-intrinsics C comparison, see `baselines/c/ssj_c_simd.c`.
+ * Uses the exact same binary input/output format and serialized `isb; mrs cntvct_el0` timer
+ * as `dist/ssj_arm64`.
  */
 
 #include <fcntl.h>
@@ -61,7 +61,7 @@ typedef struct {
 
 static inline uint64_t read_cntvct(void) {
     uint64_t v;
-    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v) :: "memory");
     return v;
 }
 
@@ -69,6 +69,29 @@ static inline uint64_t read_cntfrq(void) {
     uint64_t v;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
     return v;
+}
+
+static inline int is_finite_bits(double x) {
+    uint64_t u;
+    memcpy(&u, &x, sizeof(u));
+    return ((u >> 52) & 0x7FFULL) != 0x7FFULL;
+}
+
+static inline int is_nan_bits(double x) {
+    uint64_t u;
+    memcpy(&u, &x, sizeof(u));
+    return (((u >> 52) & 0x7FFULL) == 0x7FFULL) && ((u & 0x000FFFFFFFFFFFFFULL) != 0ULL);
+}
+
+static void *alloc64(size_t bytes) {
+    size_t rounded = ((bytes + 63U) / 64U) * 64U;
+    if (rounded == 0) rounded = 64U;
+    void *ptr = aligned_alloc(64U, rounded);
+    if (!ptr) {
+        fprintf(stderr, "Allocation failed (%zu bytes)\n", rounded);
+        exit(6);
+    }
+    return ptr;
 }
 
 /* Dense small-left matmul: out[n_e, n_a] = scale * (M[n_e, n_e] @ X[n_e, n_a]) */
@@ -305,14 +328,16 @@ static int lu_factorize(double *restrict A, size_t *restrict piv, size_t T) {
     for (size_t k = 0; k < T; ++k) {
         size_t p = k;
         double maxv = fabs(A[k * T + k]);
+        if (is_nan_bits(maxv)) return -1;
         for (size_t i = k + 1; i < T; ++i) {
             double v = fabs(A[i * T + k]);
+            if (is_nan_bits(v)) return -1;
             if (v > maxv) {
                 maxv = v;
                 p = i;
             }
         }
-        if (maxv == 0.0) return -1;
+        if (!(maxv > 1e-14)) return -1;
         if (p != k) {
             size_t tmp = piv[k];
             piv[k] = piv[p];
@@ -409,10 +434,38 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    if (hdr->n_a < 4 || hdr->n_a > 65536 || (hdr->n_a & 1ULL) != 0 ||
+        hdr->n_e < 1 || hdr->n_e > 1024 ||
+        hdr->T < 12 || hdr->T > 4096 || (hdr->T & 1ULL) != 0 ||
+        hdr->max_egm_iter < 1 || hdr->max_dist_iter < 1 ||
+        !is_finite_bits(hdr->beta) || hdr->beta <= 0.0 ||
+        !is_finite_bits(hdr->tol_egm) || hdr->tol_egm <= 0.0 ||
+        !is_finite_bits(hdr->tol_dist) || hdr->tol_dist <= 0.0 ||
+        !is_finite_bits(hdr->h_fd) || hdr->h_fd <= 0.0) {
+        fprintf(stderr, "Invalid input dimensions or scalar parameters\n");
+        munmap(mapped, (size_t)st.st_size);
+        return 2;
+    }
+
     const size_t n_a = (size_t)hdr->n_a;
     const size_t n_e = (size_t)hdr->n_e;
     const size_t T = (size_t)hdr->T;
     const size_t N = n_e * n_a;
+    if (N > 1048576U) {
+        fprintf(stderr, "State space N=%zu exceeds safety limit\n", N);
+        munmap(mapped, (size_t)st.st_size);
+        return 2;
+    }
+    const uint64_t expected_doubles =
+        (uint64_t)n_a + 2ULL * (uint64_t)n_e + 2ULL * (uint64_t)n_e * (uint64_t)n_e + 2ULL * (uint64_t)T;
+    const uint64_t expected_bytes = 128ULL + expected_doubles * sizeof(double);
+    if ((uint64_t)st.st_size < expected_bytes) {
+        fprintf(stderr, "Truncated input file: got %lld bytes, expected >= %llu\n",
+                (long long)st.st_size, (unsigned long long)expected_bytes);
+        munmap(mapped, (size_t)st.st_size);
+        return 2;
+    }
+
     const double *p = (const double *)((const uint8_t *)mapped + 128);
     const double *a_grid = p; p += n_a;
     const double *e_grid = p; p += n_e;
@@ -422,46 +475,46 @@ int main(int argc, char **argv) {
     const double *dr_mon = p; p += T;
     const double *neg_dT = p;
 
-    /* Workspace allocation */
-    double *Va_ss     = aligned_alloc(64, N * sizeof(double));
-    double *Va_tmp    = aligned_alloc(64, N * sizeof(double));
-    double *a_ss      = aligned_alloc(64, N * sizeof(double));
-    double *c_ss      = aligned_alloc(64, N * sizeof(double));
-    double *a_tmp     = aligned_alloc(64, N * sizeof(double));
-    double *c_tmp     = aligned_alloc(64, N * sizeof(double));
-    double *scratch   = aligned_alloc(64, N * sizeof(double));
-    double *D_ss      = aligned_alloc(64, N * sizeof(double));
-    double *D_tmp     = aligned_alloc(64, N * sizeof(double));
-    uint64_t *idx_ss  = aligned_alloc(64, N * sizeof(uint64_t));
-    double *w_ss      = aligned_alloc(64, N * sizeof(double));
-    uint64_t *idx_tmp = aligned_alloc(64, N * sizeof(uint64_t));
-    double *w_tmp     = aligned_alloc(64, N * sizeof(double));
+    /* Workspace allocation (64-byte aligned, NULL-checked) */
+    double *Va_ss     = alloc64(N * sizeof(double));
+    double *Va_tmp    = alloc64(N * sizeof(double));
+    double *a_ss      = alloc64(N * sizeof(double));
+    double *c_ss      = alloc64(N * sizeof(double));
+    double *a_tmp     = alloc64(N * sizeof(double));
+    double *c_tmp     = alloc64(N * sizeof(double));
+    double *scratch   = alloc64(N * sizeof(double));
+    double *D_ss      = alloc64(N * sizeof(double));
+    double *D_tmp     = alloc64(N * sizeof(double));
+    uint64_t *idx_ss  = alloc64(N * sizeof(uint64_t));
+    double *w_ss      = alloc64(N * sizeof(double));
+    uint64_t *idx_tmp = alloc64(N * sizeof(uint64_t));
+    double *w_tmp     = alloc64(N * sizeof(double));
 
-    double *E_C       = aligned_alloc(64, (T - 1) * N * sizeof(double));
-    double *E_A       = aligned_alloc(64, (T - 1) * N * sizeof(double));
-    double *dD_r      = aligned_alloc(64, T * N * sizeof(double));
-    double *dD_Y      = aligned_alloc(64, T * N * sizeof(double));
-    double *dC_r      = aligned_alloc(64, T * sizeof(double));
-    double *dA_r      = aligned_alloc(64, T * sizeof(double));
-    double *dC_Y      = aligned_alloc(64, T * sizeof(double));
-    double *dA_Y      = aligned_alloc(64, T * sizeof(double));
+    double *E_C       = alloc64((T - 1) * N * sizeof(double));
+    double *E_A       = alloc64((T - 1) * N * sizeof(double));
+    double *dD_r      = alloc64(T * N * sizeof(double));
+    double *dD_Y      = alloc64(T * N * sizeof(double));
+    double *dC_r      = alloc64(T * sizeof(double));
+    double *dA_r      = alloc64(T * sizeof(double));
+    double *dC_Y      = alloc64(T * sizeof(double));
+    double *dA_Y      = alloc64(T * sizeof(double));
 
-    double *F_tmp     = aligned_alloc(64, T * T * sizeof(double));
-    double *F_CY      = aligned_alloc(64, T * T * sizeof(double));
-    double *J_Cr      = aligned_alloc(64, T * T * sizeof(double));
-    double *J_Ar      = aligned_alloc(64, T * T * sizeof(double));
-    double *J_CY      = aligned_alloc(64, T * T * sizeof(double));
-    double *J_AY      = aligned_alloc(64, T * T * sizeof(double));
+    double *F_tmp     = alloc64(T * T * sizeof(double));
+    double *F_CY      = alloc64(T * T * sizeof(double));
+    double *J_Cr      = alloc64(T * T * sizeof(double));
+    double *J_Ar      = alloc64(T * T * sizeof(double));
+    double *J_CY      = alloc64(T * T * sizeof(double));
+    double *J_AY      = alloc64(T * T * sizeof(double));
 
-    double *H_U       = aligned_alloc(64, T * T * sizeof(double));
-    size_t *piv       = aligned_alloc(64, T * sizeof(size_t));
-    double *rhs_mon   = aligned_alloc(64, T * sizeof(double));
-    double *rhs_fisc  = aligned_alloc(64, T * sizeof(double));
-    double *dY_mon    = aligned_alloc(64, T * sizeof(double));
-    double *dA_mon    = aligned_alloc(64, T * sizeof(double));
-    double *dY_fisc   = aligned_alloc(64, T * sizeof(double));
-    double *dA_fisc   = aligned_alloc(64, T * sizeof(double));
-    double *vec_tmp   = aligned_alloc(64, T * sizeof(double));
+    double *H_U       = alloc64(T * T * sizeof(double));
+    size_t *piv       = alloc64(T * sizeof(size_t));
+    double *rhs_mon   = alloc64(T * sizeof(double));
+    double *rhs_fisc  = alloc64(T * sizeof(double));
+    double *dY_mon    = alloc64(T * sizeof(double));
+    double *dA_mon    = alloc64(T * sizeof(double));
+    double *dY_fisc   = alloc64(T * sizeof(double));
+    double *dA_fisc   = alloc64(T * sizeof(double));
+    double *vec_tmp   = alloc64(T * sizeof(double));
 
     uint64_t cntfrq = read_cntfrq();
     uint64_t t0 = read_cntvct();
@@ -476,16 +529,28 @@ int main(int argc, char **argv) {
     }
 
     uint64_t egm_iters = 0;
+    int egm_converged = 0;
     for (uint64_t it = 1; it <= hdr->max_egm_iter; ++it) {
         egm_step(Va_tmp, a_ss, c_ss, scratch, Va_ss, a_grid, e_grid, Pi, n_e, n_a, hdr->beta, hdr->r_ss, hdr->Z_ss);
         double max_diff = 0.0;
         for (size_t k = 0; k < N; ++k) {
             double d = fabs(Va_tmp[k] - Va_ss[k]);
+            if (is_nan_bits(d)) {
+                fprintf(stderr, "EGM produced NaN at iter %llu\n", (unsigned long long)it);
+                return 7;
+            }
             if (d > max_diff) max_diff = d;
             Va_ss[k] = Va_tmp[k];
         }
         egm_iters = it;
-        if (max_diff < hdr->tol_egm) break;
+        if (max_diff < hdr->tol_egm) {
+            egm_converged = 1;
+            break;
+        }
+    }
+    if (!egm_converged) {
+        fprintf(stderr, "EGM failed to converge within %llu iterations\n", (unsigned long long)hdr->max_egm_iter);
+        return 7;
     }
 
     get_lottery(idx_ss, w_ss, a_ss, a_grid, n_e, n_a);
@@ -495,16 +560,29 @@ int main(int argc, char **argv) {
     }
 
     uint64_t dist_iters = 0;
+    int dist_converged = 0;
     for (uint64_t dit = 1; dit <= hdr->max_dist_iter; ++dit) {
         forward_step(D_tmp, scratch, D_ss, idx_ss, w_ss, PiT, n_e, n_a);
         double max_diff = 0.0;
         for (size_t k = 0; k < N; ++k) {
             double d = fabs(D_tmp[k] - D_ss[k]);
+            if (is_nan_bits(d)) {
+                fprintf(stderr, "Stationary distribution produced NaN at iter %llu\n", (unsigned long long)dit);
+                return 8;
+            }
             if (d > max_diff) max_diff = d;
             D_ss[k] = D_tmp[k];
         }
         dist_iters = dit;
-        if (max_diff < hdr->tol_dist) break;
+        if (max_diff < hdr->tol_dist) {
+            dist_converged = 1;
+            break;
+        }
+    }
+    if (!dist_converged) {
+        fprintf(stderr, "Stationary distribution failed to converge within %llu iterations\n",
+                (unsigned long long)hdr->max_dist_iter);
+        return 8;
     }
 
     double A_ss = 0.0, C_ss = 0.0;

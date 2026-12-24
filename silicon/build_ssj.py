@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Raw ARM64 + 128-bit NEON machine-code emitter for `dist/ssj_arm64`.
 
-Zero compiler, zero assembler, zero linker, zero libc/libm:
+Zero compiler, zero assembler, zero linker, zero libc/libm calls (`nm -u` empty):
 emits a standalone ad-hoc signed macOS ARM64 Mach-O executable directly from Python stdlib.
 
-Implements the complete Auclert-Bardoczy-Rognlie-Straub (2021, Econometrica) pipeline:
+Implements an ABRS-style (Auclert, Bardoczy, Rognlie & Straub 2021, Econometrica)
+log-utility, fixed-income, rigid-price 1-Asset HANK Sequence-Space Jacobian specialization:
   1. Steady-state Carroll (2006) EGM + Young (2010) lottery stationary distribution D_ss
   2. ABRS (2021) Fake-News Algorithm (backward impulses, expectation vectors,
      4x4 register-blocked 128-bit NEON FP64 GEMM for F_{t,s}, recursive accumulation J_{t,s})
-  3. General Equilibrium linearized 1-Asset HANK solve (H_U * dU = -H_Z * dZ)
+  3. General Equilibrium linearized 1-Asset HANK Intertemporal Keynesian Cross solve
      via partial-pivoting NEON LU factorization for monetary & fiscal transfer shocks
-  4. Full 17-digit FP64 stdout summary + cntvct_el0/cntfrq_el0 compute-only timing
+  4. 17-digit scientific stdout summary (guarded against NaN/Inf) + cntvct_el0/cntfrq_el0 timing
 """
 
 from __future__ import annotations
@@ -105,9 +106,12 @@ CTX_BYTES = 512
 
 
 def emit_print_f64_17_subroutine(asm: Arm64Asm, fn_label: str = "_print_f64_17") -> None:
-    """Print D0 to stdout with 17 significant digits in scientific form `[-]d.dddddddddddddddd e[+-]dd`.
+    """Print D0 to stdout with 17 decimal digits in scientific form `[-]d.dddddddddddddddde[+-]dd`.
 
-    Pure ARM64 (zero libc). Preserves x19-x28, FP, LR; clobbers x0-x16, d0-d5.
+    Pure ARM64 (zero libc). Guards NaN/+Inf/-Inf via IEEE-754 exponent inspection so the
+    scaling loops can never hang. Iterative base-10 scaling is accurate to ~1-2 ULP in the
+    17th displayed digit (not a full Ryu/Dragonbox correctly-rounded formatter).
+    Preserves x19-x28, FP, LR; clobbers x0-x16, d0-d5.
     """
     c_zero = asm.add_f64_const(f"{fn_label}_zero", 0.0)
     c_one = asm.add_f64_const(f"{fn_label}_one", 1.0)
@@ -120,8 +124,43 @@ def emit_print_f64_17_subroutine(asm: Arm64Asm, fn_label: str = "_print_f64_17")
     asm.stp_pre(FP, LR, SP, -16)
     asm.sub_imm(SP, SP, 64)  # buffer at [SP .. SP+63]
 
-    # Cursor x14 starts at SP
+    # Cursor x14 starts at SP (valid ADD X14, SP, #0 stack-buffer address)
     asm.add_imm(14, SP, 0)
+
+    # Guard IEEE-754 NaN / +Inf / -Inf (exponent bits [62:52] == 0x7FF)
+    asm.fmov_x_d(7, 0)
+    asm.ubfx(8, 7, 52, 11)
+    asm.cmp_imm(8, 0x7FF)
+    finite_lbl = f"{fn_label}_finite"
+    asm.b_cond("ne", finite_lbl)
+    asm.lsl_imm(6, 7, 12)
+    inf_lbl = f"{fn_label}_is_inf"
+    asm.cbz(6, inf_lbl)
+    asm.movz(6, ord("N"))
+    asm.strb_post(6, 14, 1)
+    asm.movz(6, ord("a"))
+    asm.strb_post(6, 14, 1)
+    asm.movz(6, ord("N"))
+    asm.strb_post(6, 14, 1)
+    asm.b(f"{fn_label}_flush")
+    asm.label(inf_lbl)
+    pos_inf_lbl = f"{fn_label}_pos_inf"
+    asm.tbz(7, 63, pos_inf_lbl)
+    asm.movz(6, ord("-"))
+    asm.strb_post(6, 14, 1)
+    asm.b(f"{fn_label}_inf_txt")
+    asm.label(pos_inf_lbl)
+    asm.movz(6, ord("+"))
+    asm.strb_post(6, 14, 1)
+    asm.label(f"{fn_label}_inf_txt")
+    asm.movz(6, ord("I"))
+    asm.strb_post(6, 14, 1)
+    asm.movz(6, ord("n"))
+    asm.strb_post(6, 14, 1)
+    asm.movz(6, ord("f"))
+    asm.strb_post(6, 14, 1)
+    asm.b(f"{fn_label}_flush")
+    asm.label(finite_lbl)
 
     # Check zero
     asm.fcmp_d_zero(0)
@@ -1133,11 +1172,11 @@ def emit_build_fake_news_and_J(asm: Arm64Asm) -> None:
     asm.ret()
 
 
-def emit_lu_factorize(asm: Arm64Asm, c_one: str) -> None:
+def emit_lu_factorize(asm: Arm64Asm, c_one: str, c_lu_eps: str) -> None:
     """_lu_factorize(x0=A, x1=piv).
 
     In-place partial-pivoting LU factorization of T x T matrix A with NEON fmls.2d trailing update.
-    Exits with code 3 if singular.
+    Exits with code 3 if singular or non-finite (`!(fabs(piv) > 1e-14)` or NaN in pivot column).
     """
     asm.label("_lu_factorize")
     asm.stp_pre(FP, LR, SP, -16)
@@ -1162,15 +1201,18 @@ def emit_lu_factorize(asm: Arm64Asm, c_one: str) -> None:
     asm.movz(4, 0)  # k = 0
     k_loop = "_lu_k"
     k_done = "_lu_k_done"
+    lu_fail = "_lu_fail"
     asm.label(k_loop)
     asm.cmp(4, 2)
     asm.b_cond("ge", k_done)
 
-    # Find pivot row p in [k .. T-1] maximizing |A[i, k]|
+    # Find pivot row p in [k .. T-1] maximizing |A[i, k]|, rejecting NaN
     asm.mov(5, 4)  # p = k
     asm.madd(6, 4, 3, 0)         # row k ptr
     asm.ldr_d_reg_lsl3(0, 6, 4)  # A[k, k]
     asm.fabs_d(0, 0)             # maxv
+    asm.fcmp_d(0, 0)
+    asm.b_cond("vs", lu_fail)
 
     asm.add_imm(7, 4, 1)  # i = k + 1
     piv_loop = "_lu_piv"
@@ -1182,6 +1224,7 @@ def emit_lu_factorize(asm: Arm64Asm, c_one: str) -> None:
     asm.ldr_d_reg_lsl3(1, 8, 4)
     asm.fabs_d(1, 1)
     asm.fcmp_d(1, 0)
+    asm.b_cond("vs", lu_fail)
     piv_skip = "_lu_piv_skip"
     asm.b_cond("le", piv_skip)
     asm.fmov_d(0, 1)
@@ -1191,10 +1234,12 @@ def emit_lu_factorize(asm: Arm64Asm, c_one: str) -> None:
     asm.b(piv_loop)
     asm.label(piv_done)
 
-    # Check singularity
-    asm.fcmp_d_zero(0)
+    # Check singularity & NaN: require maxv > 1e-14 (b.gt is false for NaN and <= 1e-14)
+    asm.ldr_d_lit(1, c_lu_eps)
+    asm.fcmp_d(0, 1)
     nonsing = "_lu_nonsing"
-    asm.b_cond("ne", nonsing)
+    asm.b_cond("gt", nonsing)
+    asm.label(lu_fail)
     emit_exit(asm, 3)
     asm.label(nonsing)
 
@@ -1484,6 +1529,7 @@ def build_ssj_binary(out_path: pathlib.Path) -> dict:
     c_one_2d = asm.add_f64x2_const("_c_one_2d", 1.0, 1.0)
     c_005 = asm.add_f64_const("_c_005", 0.05)
     c_1em4 = asm.add_f64_const("_c_1em4", 1e-4)
+    c_lu_eps = asm.add_f64_const("_c_lu_eps", 1e-14)
 
     # ==================== ENTRY POINT (_main) ====================
     # macOS LC_MAIN passes x0 = argc, x1 = argv (ZERO `mov x*, sp` in entry prologue!)
@@ -1497,26 +1543,83 @@ def build_ssj_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(20, 1, 8)   # x20 = argv[1] (input.bin)
     asm.ldr(21, 1, 16)  # x21 = argv[2] (output.bin)
 
-    # Open and mmap input.bin RO (min_size = 128)
+    # Open and mmap input.bin RO (min_size = 128); returns x0 = in_ptr, x1 = file_size
     asm.mov(0, 20)
     asm.movz(1, 128)
     asm.bl("_open_mmap_ro")
     asm.mov(22, 0)  # x22 = in_ptr
+    asm.mov(28, 1)  # x28 = mapped file_size (temporary until payload check passes)
 
     # Verify INPUT_MAGIC
     asm.ldr(2, 22, 0)
     asm.mov_imm64(3, INPUT_MAGIC)
     asm.cmp(2, 3)
-    magic_ok = "_magic_ok"
-    asm.b_cond("eq", magic_ok)
-    emit_exit(asm, 2)
-    asm.label(magic_ok)
+    asm.b_cond("ne", "_bad_input")
 
-    # Load dimensions: x23=n_a, x24=n_e, x25=T, x26=N
-    asm.ldr(23, 22, 8)
-    asm.ldr(24, 22, 16)
-    asm.ldr(25, 22, 24)
-    asm.mul(26, 23, 24)  # N = n_e * n_a
+    # Load and validate dimensions:
+    #   n_a in [4, 65536] and even (NEON .2d + two-pointer interpolation)
+    #   n_e in [1, 1024]
+    #   T   in [12, 4096] and even (NEON .2d + J_CY[10, 10] stdout summary)
+    #   N = n_e * n_a <= 1_048_576 (overflow-free byte calculations)
+    asm.ldr(23, 22, 8)   # n_a
+    asm.ldr(24, 22, 16)  # n_e
+    asm.ldr(25, 22, 24)  # T
+
+    asm.cmp_imm(23, 4)
+    asm.b_cond("lo", "_bad_input")
+    asm.mov_imm64(2, 65536)
+    asm.cmp(23, 2)
+    asm.b_cond("hi", "_bad_input")
+    asm.tbnz(23, 0, "_bad_input")  # reject odd n_a
+
+    asm.cmp_imm(24, 1)
+    asm.b_cond("lo", "_bad_input")
+    asm.mov_imm64(2, 1024)
+    asm.cmp(24, 2)
+    asm.b_cond("hi", "_bad_input")
+
+    asm.cmp_imm(25, 12)
+    asm.b_cond("lo", "_bad_input")
+    asm.mov_imm64(2, 4096)
+    asm.cmp(25, 2)
+    asm.b_cond("hi", "_bad_input")
+    asm.tbnz(25, 0, "_bad_input")  # reject odd T
+
+    asm.mul(26, 23, 24)  # N = n_e * n_a (overflow-free: <= 65536 * 1024)
+    asm.mov_imm64(2, 1_048_576)
+    asm.cmp(26, 2)
+    asm.b_cond("hi", "_bad_input")
+
+    # Validate max_egm_iter >= 1 and max_dist_iter >= 1
+    asm.ldr(2, 22, 32)
+    asm.cbz(2, "_bad_input")
+    asm.ldr(2, 22, 40)
+    asm.cbz(2, "_bad_input")
+
+    # Validate finite strictly-positive scalar parameters: beta, tol_egm, tol_dist, h_fd
+    for off_idx, in_off in enumerate((48, 80, 88, 96)):
+        asm.ldr_d(0, 22, in_off)
+        asm.fmov_x_d(2, 0)
+        asm.ubfx(3, 2, 52, 11)
+        asm.cmp_imm(3, 0x7FF)
+        asm.b_cond("eq", "_bad_input")  # reject NaN / Inf
+        asm.fcmp_d_zero(0)
+        asm.b_cond("le", "_bad_input")  # reject <= 0 (le is true for <= 0 or NaN)
+        _ = off_idx
+
+    # Verify mapped file_size >= 128 + (n_a + 2*n_e + 2*n_e*n_e + 2*T) * 8
+    asm.mul(2, 24, 24)       # n_e^2
+    asm.add(2, 2, 24)        # n_e^2 + n_e
+    asm.add(2, 2, 25)        # n_e^2 + n_e + T
+    asm.lsl_imm(2, 2, 1)     # 2*n_e^2 + 2*n_e + 2*T
+    asm.add(2, 2, 23)        # n_a + 2*n_e + 2*n_e^2 + 2*T
+    asm.lsl_imm(2, 2, 3)     # * 8 bytes
+    asm.add_imm(2, 2, 128)   # + 128B header
+    asm.cmp(28, 2)
+    asm.b_cond("hs", "_input_valid")
+    asm.label("_bad_input")
+    emit_exit(asm, 2)
+    asm.label("_input_valid")
 
     # Compute exact output file size and total arena size
     # out_size = 128 + (3*N + 5*T*T + 4*T) * 8
@@ -1724,15 +1827,16 @@ def build_ssj_binary(out_path: pathlib.Path) -> dict:
     asm.b(init_j)
     asm.label(init_j_done)
 
-    # EGM fixed-point loop (x20 = it, x21 = max_egm_iter)
+    # EGM fixed-point loop (x20 = it, x21 = max_egm_iter); exits 7 on non-convergence or NaN
     asm.movz(20, 1)
     asm.ldr(21, 19, CTX_MAX_EGM)
     asm.movz(22, 0)  # egm_iters
     egm_loop = "_s1_egm"
     egm_done = "_s1_egm_done"
+    egm_fail = "_s1_egm_fail"
     asm.label(egm_loop)
     asm.cmp(20, 21)
-    asm.b_cond("gt", egm_done)
+    asm.b_cond("gt", egm_fail)
     asm.ldr(0, 19, CTX_VA_TMP)
     asm.ldr(1, 19, CTX_A_SS)
     asm.ldr(2, 19, CTX_C_SS)
@@ -1748,9 +1852,12 @@ def build_ssj_binary(out_path: pathlib.Path) -> dict:
     asm.mov(22, 20)
     asm.ldr_d(1, 19, CTX_TOL_EGM)
     asm.fcmp_d(0, 1)
-    asm.b_cond("lt", egm_done)
+    asm.b_cond("vs", egm_fail)   # NaN -> immediate failure
+    asm.b_cond("mi", egm_done)   # strict ordered d0 < tol_egm
     asm.add_imm(20, 20, 1)
     asm.b(egm_loop)
+    asm.label(egm_fail)
+    emit_exit(asm, 7)
     asm.label(egm_done)
     # Save egm_iters in output header (offset 32)
     asm.ldr(0, 19, CTX_OUT_BUF)
@@ -1791,15 +1898,16 @@ def build_ssj_binary(out_path: pathlib.Path) -> dict:
     asm.b(dp_l)
     asm.label(dp_d)
 
-    # Stationary distribution iteration
+    # Stationary distribution iteration; exits 8 on non-convergence or NaN
     asm.movz(20, 1)
     asm.ldr(21, 19, CTX_MAX_DIST)
     asm.movz(22, 0)  # dist_iters
     dist_loop = "_s1_dist"
     dist_done = "_s1_dist_done"
+    dist_fail = "_s1_dist_fail"
     asm.label(dist_loop)
     asm.cmp(20, 21)
-    asm.b_cond("gt", dist_done)
+    asm.b_cond("gt", dist_fail)
     asm.ldr(0, 19, CTX_D_TMP)
     asm.ldr(1, 19, CTX_D_SS)
     asm.ldr(2, 19, CTX_IDX_SS)
@@ -1813,9 +1921,12 @@ def build_ssj_binary(out_path: pathlib.Path) -> dict:
     asm.mov(22, 20)
     asm.ldr_d(1, 19, CTX_TOL_DIST)
     asm.fcmp_d(0, 1)
-    asm.b_cond("lt", dist_done)
+    asm.b_cond("vs", dist_fail)   # NaN -> immediate failure
+    asm.b_cond("mi", dist_done)   # strict ordered d0 < tol_dist
     asm.add_imm(20, 20, 1)
     asm.b(dist_loop)
+    asm.label(dist_fail)
+    emit_exit(asm, 8)
     asm.label(dist_done)
     asm.ldr(0, 19, CTX_OUT_BUF)
     asm.str(22, 0, 40)
@@ -2312,7 +2423,7 @@ def build_ssj_binary(out_path: pathlib.Path) -> dict:
     emit_forward_step(asm, c_one)
     emit_expect_step(asm, c_one)
     emit_build_fake_news_and_J(asm)
-    emit_lu_factorize(asm, c_one)
+    emit_lu_factorize(asm, c_one, c_lu_eps)
     emit_lu_solve(asm)
     emit_matvec(asm)
     emit_memcpy_neon(asm)

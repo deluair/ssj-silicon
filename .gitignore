@@ -3,5 +3,8 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 baselines/c/ssj_c
+baselines/c/ssj_c_fast
+baselines/c/ssj_c_simd
+baselines/c/ssj_c_simd_fast
 /tmp/
 *.tmp
