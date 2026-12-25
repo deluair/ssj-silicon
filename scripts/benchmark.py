@@ -17,6 +17,7 @@ Writes authoritative receipts to data/benchmark_results.json.
 
 from __future__ import annotations
 
+import argparse
 import json
 import pathlib
 import platform
@@ -223,7 +224,50 @@ def _parity_table(a_out, b_out) -> dict[str, dict[str, float | None]]:
     return res
 
 
+def _ratio_note(ratio: float) -> str:
+    if ratio < 1.0:
+        return f"{ratio:.3f}x of ARM64 ({1.0 / ratio:.2f}x faster)"
+    return f"{ratio:.2f}x slower"
+
+
+def _quick_fair_c_receipt(trials: int = 5) -> int:
+    """Read-only 5-trial interleaved live Fair-C (-O3 -mcpu=native) vs ARM64 receipt."""
+    inp_path = ROOT / "data" / "abrs_hank_input.bin"
+    arm_bin = ROOT / "dist" / "ssj_arm64"
+    c_simd_bin = ROOT / "baselines" / "c" / "ssj_c_simd"
+    native_res, native_outs = _bench_native_interleaved(
+        {"arm64_neon": arm_bin, "c_neon4x4_o3": c_simd_bin},
+        inp_path,
+        warmup=2,
+        trials=trials,
+    )
+    arm_ms = native_res["arm64_neon"]["compute_ms_median"]
+    fair_c_ms = native_res["c_neon4x4_o3"]["compute_ms_median"]
+    ratio = fair_c_ms / arm_ms
+    parity = _parity_table(native_outs["arm64_neon"], native_outs["c_neon4x4_o3"])
+    worst_abs = max(v["max_abs"] for v in parity.values())
+    worst_rel = max(v["rel_linf"] for v in parity.values() if v["rel_linf"] is not None)
+    cpu = _sysctl("machdep.cpu.brand_string")
+    summary_tag = f"Fair-C {1.0 / ratio:.2f}x faster" if ratio < 1.0 else f"ARM64 {ratio:.2f}x faster"
+    print(
+        f"Live Fair-C Receipt ({cpu}, {trials} interleaved trials, -O3 -mcpu=native strict FP64): "
+        f"ARM64={arm_ms:.3f} ms, Fair-C={fair_c_ms:.3f} ms, Fair-C/ARM64={ratio:.3f}x "
+        f"({summary_tag}), max_abs={worst_abs:.3e}, max_rel_linf={worst_rel:.3e}"
+    )
+    return 0
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Benchmark & parity harness for ssj-silicon.")
+    parser.add_argument(
+        "--quick-fair-c",
+        action="store_true",
+        help="Run a read-only 5-trial interleaved Fair-C (-O3 -mcpu=native) vs ARM64 receipt without writing JSON.",
+    )
+    args = parser.parse_args()
+    if args.quick_fair_c:
+        return _quick_fair_c_receipt(trials=5)
+
     inp_path = ROOT / "data" / "abrs_hank_input.bin"
     arm_bin = ROOT / "dist" / "ssj_arm64"
     c_1x4_bin = ROOT / "baselines" / "c" / "ssj_c"
@@ -424,13 +468,13 @@ def main() -> int:
     print(f"Constrained policy (a'==a_min): {e['constrained_policy_share']*100:.2f}% | Mass at a==a_min: {e['zero_current_asset_mass']*100:.2f}%")
     print(f"Full-horizon Walras (t<200): mon={e['walras_ge_mon_max_all_200']:.3e} (t={e['walras_ge_mon_argmax']}), fisc={e['walras_ge_fisc_max_all_200']:.3e} (t={e['walras_ge_fisc_argmax']})")
     print(f"ARM64 4x4 NEON       : {b['arm64_neon']['compute_ms_median']:.3f} ms compute | {b['arm64_neon']['wall_ms_median']:.3f} ms wall (FN={b['arm64_neon']['fn_ms_median']:.3f} ms, Stage-2 eff={b['arm64_stage2_effective_gflops']:.1f} GFLOP/s)")
-    print(f"4x4 NEON-C fast-math : {b['c_neon4x4_fastmath']['compute_ms_median']:.3f} ms compute ({b['speedup_compute_vs_c_neon4x4_fastmath']:.2f}x slower, FN={b['c_neon4x4_fastmath']['fn_ms_median']:.3f} ms)")
-    print(f"4x4 NEON-C strict O3 : {b['c_neon4x4_o3']['compute_ms_median']:.3f} ms compute ({b['speedup_compute_vs_c_neon4x4_o3']:.2f}x slower, FN={b['c_neon4x4_o3']['fn_ms_median']:.3f} ms)")
-    print(f"1x4 C fast-math      : {b['c_1x4_fastmath']['compute_ms_median']:.3f} ms compute ({b['speedup_compute_vs_c_1x4_fastmath']:.2f}x slower, FN={b['c_1x4_fastmath']['fn_ms_median']:.3f} ms)")
-    print(f"1x4 C strict O3      : {b['c_1x4_o3']['compute_ms_median']:.3f} ms compute ({b['speedup_compute_vs_c_1x4_o3']:.2f}x slower, FN={b['c_1x4_o3']['fn_ms_median']:.3f} ms)")
+    print(f"Fair NEON-C fast-math: {b['c_neon4x4_fastmath']['compute_ms_median']:.3f} ms compute ({_ratio_note(b['speedup_compute_vs_c_neon4x4_fastmath'])}, FN={b['c_neon4x4_fastmath']['fn_ms_median']:.3f} ms)")
+    print(f"Fair NEON-C strict O3: {b['c_neon4x4_o3']['compute_ms_median']:.3f} ms compute ({_ratio_note(b['speedup_compute_vs_c_neon4x4_o3'])}, FN={b['c_neon4x4_o3']['fn_ms_median']:.3f} ms)")
+    print(f"1x4 C fast-math      : {b['c_1x4_fastmath']['compute_ms_median']:.3f} ms compute ({_ratio_note(b['speedup_compute_vs_c_1x4_fastmath'])}, FN={b['c_1x4_fastmath']['fn_ms_median']:.3f} ms)")
+    print(f"1x4 C strict O3      : {b['c_1x4_o3']['compute_ms_median']:.3f} ms compute ({_ratio_note(b['speedup_compute_vs_c_1x4_o3'])}, FN={b['c_1x4_o3']['fn_ms_median']:.3f} ms)")
     if sj_res:
-        print(f"SJ (Numba, 15 warm)  : {sj_res['warm_compute_ms_median']:.3f} ms warm | {sj_res['cold_ms']:.1f} ms cold ({b['speedup_compute_vs_sj_warm']:.2f}x slower warm)")
-    print(f"Python NumPy (15)    : {b['python_numpy']['compute_ms_median']:.3f} ms compute | {b['python_numpy']['wall_ms_median']:.3f} ms wall ({b['speedup_compute_vs_python']:.2f}x slower)")
+        print(f"SJ (Numba, 15 warm)  : {sj_res['warm_compute_ms_median']:.3f} ms warm | {sj_res['cold_ms']:.1f} ms cold ({_ratio_note(b['speedup_compute_vs_sj_warm'])} warm)")
+    print(f"Python NumPy (15)    : {b['python_numpy']['compute_ms_median']:.3f} ms compute | {b['python_numpy']['wall_ms_median']:.3f} ms wall ({_ratio_note(b['speedup_compute_vs_python'])})")
     print(
         f"Parity Class {summary['parity']['parity_class']}: "
         f"max_abs_vs_4x4C={worst_abs_c_simd:.3e}, max_abs_vs_1x4C={worst_abs_c_1x4:.3e}, "

@@ -125,30 +125,38 @@ def main() -> int:
     sj = bm.get("sequence_jacobian_numba")
     has_sj = sj is not None and sj.get("warm_compute_ms_median") is not None
 
+    def _cmp_note(ms: float) -> str:
+        ratio = ms / arm_ms
+        if ratio < 0.995:
+            return f"{ratio:.2f}× of ARM64 ({1.0 / ratio:.2f}× faster)"
+        if ratio <= 1.005:
+            return f"{ratio:.2f}× (parity)"
+        return f"{ratio:.2f}× slower than ARM64"
+
     rows = [
         (
             "Raw ARM64 4×4 NEON\n(16.2 KiB, 0 libc calls)",
             arm_ms,
             "#3FB950",
-            "1.00× baseline",
+            "1.00× ARM64 baseline",
         ),
         (
-            "4×4 NEON-C (-ffast-math)\n(matched intrinsics)",
+            "Fair NEON-C (-ffast-math)\n(full-pipeline + 4×4 GEMM)",
             c4f_ms,
             "#56D364",
-            f"{c4f_ms / arm_ms:.2f}× slower",
+            _cmp_note(c4f_ms),
         ),
         (
-            "4×4 NEON-C (strict -O3)\n(matched intrinsics)",
+            "Fair NEON-C (strict -O3)\n(full-pipeline + 4×4 GEMM)",
             c4_ms,
             "#58A6FF",
-            f"{c4_ms / arm_ms:.2f}× slower",
+            _cmp_note(c4_ms),
         ),
         (
             "1×4 C (-ffast-math)\n(clang auto-vec)",
             c1f_ms,
             "#79C0FF",
-            f"{c1f_ms / arm_ms:.2f}× slower",
+            _cmp_note(c1f_ms),
         ),
     ]
     if has_sj:
@@ -167,13 +175,13 @@ def main() -> int:
                 "Python NumPy/SciPy\n(+ Accelerate BLAS)",
                 py_ms,
                 "#F778BA",
-                f"{py_ms / arm_ms:.2f}× slower",
+                _cmp_note(py_ms),
             ),
             (
                 "1×4 C (strict -O3)\n(no reassociation)",
                 c1_ms,
                 "#D2A8FF",
-                f"{c1_ms / arm_ms:.2f}× slower",
+                _cmp_note(c1_ms),
             ),
         ]
     )
@@ -194,7 +202,7 @@ def main() -> int:
     ax2.set_yticklabels(labels, fontsize=8.3, color="#E6EDF3")
 
     max_tp = max(throughputs)
-    ax2.set_xlim(0, max_tp * 1.56)
+    ax2.set_xlim(0, max_tp * 1.68)
     for bar, tp, ms, note in zip(bars, throughputs, times_ms, notes):
         ax2.text(
             tp + max_tp * 0.022,
@@ -208,8 +216,8 @@ def main() -> int:
         )
 
     ax2.set_title(
-        f"Full SS + 4×(200×200) Fake-News + GE Throughput ({hw['cpu']}, {trials} trials)",
-        fontsize=10.5,
+        f"Full SS + 4×(200×200) Fake-News + GE ({hw['cpu']}, {trials} trials)",
+        fontsize=9.9,
         fontweight="bold",
         color="#F0F6FC",
         pad=11,
@@ -229,7 +237,7 @@ def main() -> int:
         0.5,
         0.892,
         f"Log-utility fixed-income rigid-price specialization (B=1.4, σ=1, n_a=128, n_e=7, T=200)  |  "
-        f"Parity Class {data['parity']['parity_class']} (max |err| vs 4×4 C = {data['parity']['worst_abs_vs_c_neon4x4_o3']:.2e}, "
+        f"Parity Class {data['parity']['parity_class']} (max |err| vs Fair NEON-C = {data['parity']['worst_abs_vs_c_neon4x4_o3']:.2e}, "
         f"vs Python = {data['parity']['worst_abs_vs_python']:.2e})  |  {data['binary']['neon_vector_instruction_count']} NEON ops",
         ha="center",
         fontsize=8.3,

@@ -23,7 +23,7 @@ echo "=== Gate 2/6: Assemble raw ARM64+NEON binary dist/ssj_arm64 & verify deter
 python3 silicon/build_ssj.py
 "${PY_CMD[@]}" scripts/generate_data.py --verify-binary
 
-echo "=== Gate 3/6: Compile matched 4x4 NEON-C & 1x4 C baselines (strict -O3 & -ffast-math) ==="
+echo "=== Gate 3/6: Compile matched Fair NEON-C & 1x4 C baselines (strict -O3 & -ffast-math) ==="
 clang -O3 -mcpu=native -Wall -Wextra -o baselines/c/ssj_c baselines/c/ssj_c.c -lm
 clang -O3 -mcpu=native -ffast-math -Wall -Wextra -o baselines/c/ssj_c_fast baselines/c/ssj_c.c -lm
 clang -O3 -mcpu=native -Wall -Wextra -o baselines/c/ssj_c_simd baselines/c/ssj_c_simd.c -lm
@@ -32,8 +32,9 @@ clang -O3 -mcpu=native -ffast-math -Wall -Wextra -o baselines/c/ssj_c_simd_fast 
 echo "=== Gate 4/6: Binary hygiene, codesign, NEON opcodes, full-disasm & leak scan ==="
 PYTHONPATH="$ROOT" "${PY_CMD[@]}" -m pytest -q tests/test_binary_hygiene.py
 
-echo "=== Gate 5/6: Parity Class A, full-horizon Walras, brute-force SSJ & safety guards ==="
+echo "=== Gate 5/6: Parity Class A, full-horizon Walras, brute-force SSJ, safety guards & live Fair-C receipt ==="
 PYTHONPATH="$ROOT" "${PY_CMD[@]}" -m pytest -q tests/test_parity.py
+"${PY_CMD[@]}" scripts/benchmark.py --quick-fair-c
 
 echo "=== Gate 6/6: Local CI cost guard (zero billable GitHub Actions) ==="
 if [ -d ".github/workflows" ]; then

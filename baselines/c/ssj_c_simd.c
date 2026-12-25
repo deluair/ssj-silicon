@@ -1,11 +1,18 @@
 /*
- * Matched 4x4 NEON-intrinsics C baseline for an ABRS-style
+ * Matched Fair NEON-intrinsics C baseline for an ABRS-style
  * (Auclert, Bardoczy, Rognlie & Straub 2021) log-utility, fixed-income,
  * rigid-price 1-Asset HANK Sequence-Space Jacobian specialization.
  *
- * Implements the EXACT same 4x4 register-blocked 128-bit NEON FP64 Fake-News GEMM
- * (16 float64x2_t accumulators via <arm_neon.h> vfmaq_f64 + vpaddd_f64) and serialized
- * `isb; mrs cntvct_el0` timer as `dist/ssj_arm64`.
+ * Implements the EXACT same 128-bit NEON FP64 microkernels across all three stages as
+ * `dist/ssj_arm64`:
+ *   - Stage 1: NEON `vmaxq_f64`/`vmaxvq_f64` (`fmax.2d`/`fmaxp.2d`) NaN-propagating
+ *     `diff_and_copy_neon`, sliding-window register-promoted Young lottery scatter
+ *     (exact bit-for-bit FP64 order; avoids Clang `ldp`/`stp` 8B partial store-to-load
+ *     forwarding stalls on Apple Silicon), and NEON `vfmaq_f64` steady-state aggregates.
+ *   - Stage 2: NEON `vfmaq_f64` direct responses and 4x4 register-blocked 128-bit NEON
+ *     FP64 Fake-News GEMM (16 `float64x2_t` accumulators via `vfmaq_f64` + `vpaddd_f64`).
+ *   - Stage 3: NEON `vfmaq_f64` `lu_solve` and `matvec`, plus serialized
+ *     `isb; mrs cntvct_el0` timing.
  *
  * Compiled as both:
  *   - Strict FP64: clang -O3 -mcpu=native -Wall -Wextra -o baselines/c/ssj_c_simd baselines/c/ssj_c_simd.c -lm
@@ -97,6 +104,42 @@ static void *alloc64(size_t bytes) {
         exit(6);
     }
     return ptr;
+}
+
+/*
+ * NEON convergence norm & copy: dst_old <- src_new, returning max_k |src_new[k] - dst_old[k]|.
+ * Uses ARM64 fmax.2d / fmaxp.2d (vmaxq_f64 / vmaxvq_f64), which strictly propagate IEEE-754 NaN,
+ * matching `dist/ssj_arm64:_diff_and_copy` without a per-element branch blocking vectorization.
+ */
+static double diff_and_copy_neon(double *restrict dst_old, const double *restrict src_new, size_t N) {
+    float64x2_t m0 = vdupq_n_f64(0.0);
+    float64x2_t m1 = vdupq_n_f64(0.0);
+    size_t k = 0;
+    for (; k + 4 <= N; k += 4) {
+        float64x2_t o0 = vld1q_f64(dst_old + k);
+        float64x2_t n0 = vld1q_f64(src_new + k);
+        float64x2_t o1 = vld1q_f64(dst_old + k + 2);
+        float64x2_t n1 = vld1q_f64(src_new + k + 2);
+        m0 = vmaxq_f64(m0, vabsq_f64(vsubq_f64(n0, o0)));
+        m1 = vmaxq_f64(m1, vabsq_f64(vsubq_f64(n1, o1)));
+        vst1q_f64(dst_old + k, n0);
+        vst1q_f64(dst_old + k + 2, n1);
+    }
+    for (; k + 2 <= N; k += 2) {
+        float64x2_t o0 = vld1q_f64(dst_old + k);
+        float64x2_t n0 = vld1q_f64(src_new + k);
+        m0 = vmaxq_f64(m0, vabsq_f64(vsubq_f64(n0, o0)));
+        vst1q_f64(dst_old + k, n0);
+    }
+    m0 = vmaxq_f64(m0, m1);
+    double max_diff = vmaxvq_f64(m0);
+    for (; k < N; ++k) {
+        double d = fabs(src_new[k] - dst_old[k]);
+        if (is_nan_bits(d)) return d;
+        if (d > max_diff) max_diff = d;
+        dst_old[k] = src_new[k];
+    }
+    return max_diff;
 }
 
 /* Dense small-left matmul: out[n_e, n_a] = scale * (M[n_e, n_e] @ X[n_e, n_a]) */
@@ -229,18 +272,43 @@ static void forward_step(
     size_t n_a
 ) {
     memset(D_mid, 0, n_e * n_a * sizeof(double));
+    if (n_a == 0) return;
     for (size_t j = 0; j < n_e; ++j) {
         const double *restrict din = D_in + j * n_a;
         const uint64_t *restrict ij = idx + j * n_a;
         const double *restrict wj = w + j * n_a;
         double *restrict dm = D_mid + j * n_a;
+        /*
+         * Sliding-window register promotion for (dm[k], dm[k+1]).
+         * Preserves the exact bit-for-bit IEEE-754 accumulation order for any idx[]
+         * while eliminating Clang's ldp/stp 16B coalescing -> 8B partial store-to-load
+         * forwarding hazard on Apple Silicon when monotone lottery brackets step k -> k+1.
+         */
+        size_t prev_k = (size_t)ij[0];
+        double v0 = dm[prev_k];
+        double v1 = dm[prev_k + 1];
         for (size_t i = 0; i < n_a; ++i) {
             size_t k = (size_t)ij[i];
             double d = din[i];
             double p = wj[i];
-            dm[k] += p * d;
-            dm[k + 1] += (1.0 - p) * d;
+            if (k == prev_k) {
+                v0 += p * d;
+                v1 += (1.0 - p) * d;
+            } else if (k == prev_k + 1) {
+                dm[prev_k] = v0;
+                prev_k = k;
+                v0 = v1 + p * d;
+                v1 = dm[k + 1] + (1.0 - p) * d;
+            } else {
+                dm[prev_k] = v0;
+                dm[prev_k + 1] = v1;
+                prev_k = k;
+                v0 = dm[k] + p * d;
+                v1 = dm[k + 1] + (1.0 - p) * d;
+            }
         }
+        dm[prev_k] = v0;
+        dm[prev_k + 1] = v1;
     }
     matmul_small_left(D_out, PiT, D_mid, n_e, n_a, 1.0);
 }
@@ -459,7 +527,7 @@ static int lu_factorize(double *restrict A, size_t *restrict piv, size_t T) {
     return 0;
 }
 
-/* Solve LU x = P b */
+/* Solve LU x = P b using explicit NEON vfmaq_f64 dot products (matching dist/ssj_arm64) */
 static void lu_solve(
     double *restrict x,
     const double *restrict LU,
@@ -472,27 +540,43 @@ static void lu_solve(
     }
     for (size_t i = 1; i < T; ++i) {
         const double *restrict ri = LU + i * T;
-        double s = x[i];
-        for (size_t j = 0; j < i; ++j) {
-            s -= ri[j] * x[j];
+        float64x2_t acc = vdupq_n_f64(0.0);
+        size_t j = 0;
+        for (; j + 2 <= i; j += 2) {
+            acc = vfmaq_f64(acc, vld1q_f64(ri + j), vld1q_f64(x + j));
         }
+        double s = x[i] - vpaddd_f64(acc);
+        if (j < i) s -= ri[j] * x[j];
         x[i] = s;
     }
     for (size_t ii = T; ii-- > 0;) {
         const double *restrict ri = LU + ii * T;
-        double s = x[ii];
-        for (size_t j = ii + 1; j < T; ++j) {
-            s -= ri[j] * x[j];
+        float64x2_t acc = vdupq_n_f64(0.0);
+        size_t j = ii + 1;
+        for (; j + 2 <= T; j += 2) {
+            acc = vfmaq_f64(acc, vld1q_f64(ri + j), vld1q_f64(x + j));
         }
+        double s = x[ii] - vpaddd_f64(acc);
+        if (j < T) s -= ri[j] * x[j];
         x[ii] = s / ri[ii];
     }
 }
 
+/* Dense matvec y = M @ x using 2x unrolled NEON vfmaq_f64 (matching dist/ssj_arm64) */
 static void matvec(double *restrict y, const double *restrict M, const double *restrict x, size_t T) {
     for (size_t i = 0; i < T; ++i) {
         const double *restrict ri = M + i * T;
-        double acc = 0.0;
-        for (size_t j = 0; j < T; ++j) {
+        float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
+        size_t j = 0;
+        for (; j + 4 <= T; j += 4) {
+            a0 = vfmaq_f64(a0, vld1q_f64(ri + j), vld1q_f64(x + j));
+            a1 = vfmaq_f64(a1, vld1q_f64(ri + j + 2), vld1q_f64(x + j + 2));
+        }
+        for (; j + 2 <= T; j += 2) {
+            a0 = vfmaq_f64(a0, vld1q_f64(ri + j), vld1q_f64(x + j));
+        }
+        double acc = vpaddd_f64(vaddq_f64(a0, a1));
+        for (; j < T; ++j) {
             acc += ri[j] * x[j];
         }
         y[i] = acc;
@@ -627,15 +711,10 @@ int main(int argc, char **argv) {
     int egm_converged = 0;
     for (uint64_t it = 1; it <= hdr->max_egm_iter; ++it) {
         egm_step(Va_tmp, a_ss, c_ss, scratch, Va_ss, a_grid, e_grid, Pi, n_e, n_a, hdr->beta, hdr->r_ss, hdr->Z_ss);
-        double max_diff = 0.0;
-        for (size_t k = 0; k < N; ++k) {
-            double d = fabs(Va_tmp[k] - Va_ss[k]);
-            if (is_nan_bits(d)) {
-                fprintf(stderr, "EGM produced NaN at iter %llu\n", (unsigned long long)it);
-                return 7;
-            }
-            if (d > max_diff) max_diff = d;
-            Va_ss[k] = Va_tmp[k];
+        double max_diff = diff_and_copy_neon(Va_ss, Va_tmp, N);
+        if (is_nan_bits(max_diff)) {
+            fprintf(stderr, "EGM produced NaN at iter %llu\n", (unsigned long long)it);
+            return 7;
         }
         egm_iters = it;
         if (max_diff < hdr->tol_egm) {
@@ -658,15 +737,10 @@ int main(int argc, char **argv) {
     int dist_converged = 0;
     for (uint64_t dit = 1; dit <= hdr->max_dist_iter; ++dit) {
         forward_step(D_tmp, scratch, D_ss, idx_ss, w_ss, PiT, n_e, n_a);
-        double max_diff = 0.0;
-        for (size_t k = 0; k < N; ++k) {
-            double d = fabs(D_tmp[k] - D_ss[k]);
-            if (is_nan_bits(d)) {
-                fprintf(stderr, "Stationary distribution produced NaN at iter %llu\n", (unsigned long long)dit);
-                return 8;
-            }
-            if (d > max_diff) max_diff = d;
-            D_ss[k] = D_tmp[k];
+        double max_diff = diff_and_copy_neon(D_ss, D_tmp, N);
+        if (is_nan_bits(max_diff)) {
+            fprintf(stderr, "Stationary distribution produced NaN at iter %llu\n", (unsigned long long)dit);
+            return 8;
         }
         dist_iters = dit;
         if (max_diff < hdr->tol_dist) {
@@ -680,10 +754,27 @@ int main(int argc, char **argv) {
         return 8;
     }
 
-    double A_ss = 0.0, C_ss = 0.0;
-    for (size_t k = 0; k < N; ++k) {
-        A_ss += D_ss[k] * a_ss[k];
-        C_ss += D_ss[k] * c_ss[k];
+    float64x2_t vA0 = vdupq_n_f64(0.0), vC0 = vdupq_n_f64(0.0);
+    float64x2_t vA1 = vdupq_n_f64(0.0), vC1 = vdupq_n_f64(0.0);
+    size_t k_agg = 0;
+    for (; k_agg + 4 <= N; k_agg += 4) {
+        float64x2_t d0 = vld1q_f64(D_ss + k_agg);
+        float64x2_t d1 = vld1q_f64(D_ss + k_agg + 2);
+        vA0 = vfmaq_f64(vA0, d0, vld1q_f64(a_ss + k_agg));
+        vC0 = vfmaq_f64(vC0, d0, vld1q_f64(c_ss + k_agg));
+        vA1 = vfmaq_f64(vA1, d1, vld1q_f64(a_ss + k_agg + 2));
+        vC1 = vfmaq_f64(vC1, d1, vld1q_f64(c_ss + k_agg + 2));
+    }
+    for (; k_agg + 2 <= N; k_agg += 2) {
+        float64x2_t d0 = vld1q_f64(D_ss + k_agg);
+        vA0 = vfmaq_f64(vA0, d0, vld1q_f64(a_ss + k_agg));
+        vC0 = vfmaq_f64(vC0, d0, vld1q_f64(c_ss + k_agg));
+    }
+    double A_ss = vpaddd_f64(vaddq_f64(vA0, vA1));
+    double C_ss = vpaddd_f64(vaddq_f64(vC0, vC1));
+    for (; k_agg < N; ++k_agg) {
+        A_ss += D_ss[k_agg] * a_ss[k_agg];
+        C_ss += D_ss[k_agg] * c_ss[k_agg];
     }
 
     uint64_t t1 = read_cntvct();
@@ -711,13 +802,30 @@ int main(int argc, char **argv) {
             egm_step(D_tmp, a_tmp, c_tmp, scratch, Va_tmp, a_grid, e_grid, Pi, n_e, n_a, hdr->beta, r_s, Z_s);
             memcpy(Va_tmp, D_tmp, N * sizeof(double));
 
-            double dc = 0.0, da = 0.0;
-            for (size_t k = 0; k < N; ++k) {
-                dc += D_ss[k] * (c_tmp[k] - c_ss[k]);
-                da += D_ss[k] * (a_tmp[k] - a_ss[k]);
+            float64x2_t vc0 = vdupq_n_f64(0.0), va0 = vdupq_n_f64(0.0);
+            float64x2_t vc1 = vdupq_n_f64(0.0), va1 = vdupq_n_f64(0.0);
+            size_t k_dir = 0;
+            for (; k_dir + 4 <= N; k_dir += 4) {
+                float64x2_t d0 = vld1q_f64(D_ss + k_dir);
+                float64x2_t d1 = vld1q_f64(D_ss + k_dir + 2);
+                vc0 = vfmaq_f64(vc0, d0, vsubq_f64(vld1q_f64(c_tmp + k_dir), vld1q_f64(c_ss + k_dir)));
+                va0 = vfmaq_f64(va0, d0, vsubq_f64(vld1q_f64(a_tmp + k_dir), vld1q_f64(a_ss + k_dir)));
+                vc1 = vfmaq_f64(vc1, d1, vsubq_f64(vld1q_f64(c_tmp + k_dir + 2), vld1q_f64(c_ss + k_dir + 2)));
+                va1 = vfmaq_f64(va1, d1, vsubq_f64(vld1q_f64(a_tmp + k_dir + 2), vld1q_f64(a_ss + k_dir + 2)));
             }
-            dC_dir[s] = dc * inv_h;
-            dA_dir[s] = da * inv_h;
+            for (; k_dir + 2 <= N; k_dir += 2) {
+                float64x2_t d0 = vld1q_f64(D_ss + k_dir);
+                vc0 = vfmaq_f64(vc0, d0, vsubq_f64(vld1q_f64(c_tmp + k_dir), vld1q_f64(c_ss + k_dir)));
+                va0 = vfmaq_f64(va0, d0, vsubq_f64(vld1q_f64(a_tmp + k_dir), vld1q_f64(a_ss + k_dir)));
+            }
+            double dc = vpaddd_f64(vaddq_f64(vc0, vc1));
+            double da = vpaddd_f64(vaddq_f64(va0, va1));
+            for (; k_dir < N; ++k_dir) {
+                dc += D_ss[k_dir] * (c_tmp[k_dir] - c_ss[k_dir]);
+                da += D_ss[k_dir] * (a_tmp[k_dir] - a_ss[k_dir]);
+            }
+            dC_dir[s] = dc / h;
+            dA_dir[s] = da / h;
 
             get_lottery(idx_tmp, w_tmp, a_tmp, a_grid, n_e, n_a);
             forward_step(D_tmp, scratch, D_ss, idx_tmp, w_tmp, PiT, n_e, n_a);
